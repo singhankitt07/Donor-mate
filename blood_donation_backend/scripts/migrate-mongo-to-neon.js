@@ -83,9 +83,8 @@ const collections = [
   },
 ];
 
-async function migrateCollection(sourceDb, pool, migration) {
+async function migrateCollection(sourceDb, pool, migration, sourceCount) {
   const source = sourceDb.collection(migration.source);
-  const sourceCount = await source.countDocuments();
   const cursor = source.find({}, { batchSize: 250 });
   let batch = [];
   let inserted = 0;
@@ -135,10 +134,25 @@ export async function migrateMongoToNeon() {
     await mongoClient.connect();
     const sourceDb = mongoClient.db("bloodDb");
     const pool = getPool();
+    const sourceCounts = await Promise.all(
+      collections.map(async (migration) => ({
+        migration,
+        count: await sourceDb.collection(migration.source).countDocuments(),
+      })),
+    );
+    const userCount = sourceCounts.find(
+      ({ migration }) => migration.source === "users",
+    )?.count;
+    if (!userCount) {
+      throw new Error(
+        "The MongoDB bloodDb.users collection is empty; refusing to migrate from an unverified source database.",
+      );
+    }
+
     const results = [];
 
-    for (const migration of collections) {
-      results.push(await migrateCollection(sourceDb, pool, migration));
+    for (const { migration, count } of sourceCounts) {
+      results.push(await migrateCollection(sourceDb, pool, migration, count));
     }
 
     for (const result of results) {
