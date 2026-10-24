@@ -17,11 +17,11 @@ app.use(cors());
 app.use("/api/auth", authRoutes);
 app.use("/api/home",userRoutes);
 
-app.get("/", (req, res) => {
+app.get(["/", "/api"], (req, res) => {
   res.send("API is running...");
 });
 
-app.get("/health", async (req, res) => {
+app.get(["/health", "/api/health"], async (req, res) => {
   try {
     await getPool().query("SELECT 1");
     res.status(200).json({ status: "ok", database: "connected" });

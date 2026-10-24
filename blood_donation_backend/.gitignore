@@ -49,3 +49,5 @@ yarn-error.log*
 Thumbs.db
 
 Vavo-data-modeling.svg
+.vercel
+.env*

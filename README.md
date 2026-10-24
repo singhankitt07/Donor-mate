@@ -39,4 +39,4 @@ Use Python 3 and run `python main.py` from `Blood-donation-match/`.
 
 ## Production
 
-The Flutter app and API are separate deployable components. The API requires a server-side `DATABASE_URL`; never put database credentials in Flutter build arguments or client code. Configure the Flutter app's `API_BASE_URL` with the deployed API's public URL. Account credentials, Neon project setup, and Vercel deployment still need to be configured in their respective provider accounts before production can be released.
+The Neon database and Vercel API project are provisioned. The API's production `DATABASE_URL` is configured as a Vercel secret; never put database credentials in Flutter build arguments or client code. The Vercel API health route is `/api/health`. Before changing the Flutter app's `API_BASE_URL` to the Vercel endpoint, migrate the existing MongoDB data and verify authentication and request flows. Keep the current client pointed at the existing API until this cutover is verified.

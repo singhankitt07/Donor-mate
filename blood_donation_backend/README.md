@@ -32,3 +32,7 @@ The one-time migration copies the `users`, `bloodrequests`, and `donationreqs` c
 ## Deployment
 
 Set `DATABASE_URL` as a server-side environment variable for the API deployment. Do not bundle it into the Flutter app. The Flutter web app and this API are separate deployments; configure the app to use the deployed API URL and configure the API host for the app's allowed origins before release.
+
+### Vercel API
+
+The Vercel project root is `blood_donation_backend/`. The `api/[...path].js` function initializes the database before forwarding requests to Express. Health check: `/api/health`. Keep deployment protection enabled until the data migration and client cutover are verified; production deployment secrets must include `DATABASE_URL`.
