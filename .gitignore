@@ -31,3 +31,4 @@ Blood-donation-match/blood_data.csv
 # Local tooling
 .idea/
 .vscode/
+.vercel/
