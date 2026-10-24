@@ -6,6 +6,7 @@ import 'package:donor_mate/loginscreen.dart';
 import 'package:donor_mate/signupscreen.dart';
 import 'package:donor_mate/splashscreen.dart';
 import 'package:donor_mate/user_type_page.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:dots_indicator/dots_indicator.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -15,7 +16,10 @@ import 'package:permission_handler/permission_handler.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  if (await Permission.locationWhenInUse.isDenied) {
+  if (!kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) &&
+      await Permission.locationWhenInUse.isDenied) {
     await Permission.locationWhenInUse.request();
   }
 
