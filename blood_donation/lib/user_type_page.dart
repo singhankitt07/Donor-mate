@@ -67,35 +67,38 @@ class _UserTypePageState extends State<UserTypePage> {
             child: Column(
               children: [
                 Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Image.asset(
-                        'assets/pngegg.png',
-                        height: 200,
-                        errorBuilder: (context, error, stackTrace) =>
-                            Image.network(
-                          'https://hebbkx1anhila5yf.public.blob.vercel-storage.com/Screenshot%202025-03-16%20at%202.13.54%E2%80%AFPM-pwxgntu0nnByMtzadyYmTplJ7UfJsM.png',
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Image.asset(
+                          'assets/pngegg.png',
                           height: 200,
+                          errorBuilder: (context, error, stackTrace) =>
+                              Image.network(
+                            'https://hebbkx1anhila5yf.public.blob.vercel-storage.com/Screenshot%202025-03-16%20at%202.13.54%E2%80%AFPM-pwxgntu0nnByMtzadyYmTplJ7UfJsM.png',
+                            height: 200,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 40),
-                      Text(
-                        'I am a',
-                        style: GoogleFonts.nunitoSans(
-                          fontSize: 24,
-                          fontWeight: FontWeight.bold,
+                        const SizedBox(height: 40),
+                        Text(
+                          'I am a',
+                          style: GoogleFonts.nunitoSans(
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 20),
-                      _buildUserTypeOption('Donor'),
-                      const SizedBox(height: 15),
-                      _buildUserTypeOption('Patient'),
-                      const SizedBox(height: 15),
-                      _buildUserTypeOption('Hospital'),
-                      const SizedBox(height: 15),
-                      _buildUserTypeOption('Organization'),
-                    ],
+                        const SizedBox(height: 20),
+                        _buildUserTypeOption('Donor'),
+                        const SizedBox(height: 15),
+                        _buildUserTypeOption('Patient'),
+                        const SizedBox(height: 15),
+                        _buildUserTypeOption('Hospital'),
+                        const SizedBox(height: 15),
+                        _buildUserTypeOption('Organization'),
+                      ],
+                    ),
                   ),
                 ),
                 SizedBox(
