@@ -202,7 +202,7 @@ export const createBloodRequest = async (req, res) => {
   }
 
   try {
-    if (!["Patient", "Hospital", "Organization"].includes(req.user.userType)) {
+    if (!["Donor", "Patient", "Hospital", "Organization"].includes(req.user.userType)) {
       return res.status(403).json({ message: "This account type cannot create blood requests." });
     }
     if (req.user.status !== "active") {
