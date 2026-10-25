@@ -16,14 +16,15 @@ export default function LoginPage() {
     const form = new FormData(event.currentTarget);
     setLoading(true);
     try {
-      await apiRequest<{ user: User }>("/api/auth/login", {
+      const { user } = await apiRequest<{ user: User }>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
           email: form.get("email"),
           password: form.get("password"),
         }),
       });
-      router.push("/dashboard");
+      const nextPath = new URLSearchParams(window.location.search).get("next");
+      router.replace(nextPath === "/admin" && user.isAdmin ? "/admin" : "/dashboard");
       router.refresh();
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 503) {

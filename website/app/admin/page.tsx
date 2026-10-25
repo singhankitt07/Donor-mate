@@ -74,7 +74,7 @@ export default function AdminPage() {
       setOverview(result);
     } catch (reason) {
       if (reason instanceof ApiError && reason.status === 401) {
-        router.replace("/login");
+        router.replace("/login?next=%2Fadmin");
       } else {
         setError(reason instanceof Error ? reason.message : "Admin dashboard is unavailable.");
       }

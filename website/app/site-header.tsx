@@ -44,6 +44,7 @@ export default function SiteHeader() {
           {links.map((link) => (
             <Link key={link.href} href={link.href}>{link.label}</Link>
           ))}
+          {!user?.isAdmin && <Link href="/admin">Admin login</Link>}
         </nav>
         <details className="mobile-nav">
           <summary aria-label="Open navigation">Menu</summary>
@@ -51,7 +52,7 @@ export default function SiteHeader() {
             {links.map((link) => (
               <Link key={link.href} href={link.href}>{link.label}</Link>
             ))}
-            {user?.isAdmin && <Link href="/admin">Admin dashboard</Link>}
+            <Link href="/admin">{user?.isAdmin ? "Admin dashboard" : "Admin login"}</Link>
           </nav>
         </details>
         <div className="header-actions">
