@@ -167,7 +167,7 @@ h1, h2 { font-family: "Segoe UI", Arial, sans-serif; letter-spacing: -2px; }
 .button-small { min-height: 33px; padding: 0 10px; font-size: 11px; }
 .about-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .about-card { padding: 23px; border: 1px solid var(--line); border-radius: 8px; }
-.about-card h2 { font: 700 16px "Segoe UI", Arial, sans-serif; }
+.about-card h2 { font: 700 16px "Segoe UI", Arial, sans-serif; letter-spacing: -.4px; }
 .about-card p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.75; }
 
 @media (max-width: 800px) {
