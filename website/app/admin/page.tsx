@@ -26,10 +26,39 @@ type OpenRequest = {
   created_at: string;
 };
 
+type Account = {
+  id: string;
+  name: string;
+  email: string;
+  phone: string | null;
+  user_type: string;
+  blood_group: string | null;
+  city: string;
+  state: string | null;
+  status: string;
+  login_count: number;
+  last_login_at: string | null;
+  created_at: string;
+};
+
 type AdminOverview = {
   pendingUsers: PendingUser[];
   openRequests: OpenRequest[];
-  totals: { accounts: string; available_donors: string; open_requests: string };
+  accounts: Account[];
+  totals: {
+    accounts: string;
+    donors: string;
+    donor_logins: string;
+    recipients: string;
+    recipient_logins: string;
+    organizations: string;
+    organization_logins: string;
+    logged_in_accounts: string;
+    successful_logins: string;
+    recent_logins: string;
+    available_donors: string;
+    open_requests: string;
+  };
 };
 
 export default function AdminPage() {
@@ -91,8 +120,12 @@ export default function AdminPage() {
         </div>
       ) : (
         <>
-          <div className="dashboard-grid">
-            <article className="dashboard-card"><p className="eyebrow">Community</p><h2>{overview.totals.accounts} accounts</h2></article>
+          <div className="dashboard-grid admin-stats">
+            <article className="dashboard-card"><p className="eyebrow">Donors</p><h2>{overview.totals.donors}</h2><p>{overview.totals.donor_logins} have signed in</p></article>
+            <article className="dashboard-card"><p className="eyebrow">Recipients</p><h2>{overview.totals.recipients}</h2><p>{overview.totals.recipient_logins} have signed in</p></article>
+            <article className="dashboard-card"><p className="eyebrow">Organizations &amp; hospitals</p><h2>{overview.totals.organizations}</h2><p>{overview.totals.organization_logins} have signed in</p></article>
+            <article className="dashboard-card"><p className="eyebrow">Community accounts</p><h2>{overview.totals.accounts}</h2><p>{overview.totals.logged_in_accounts} have signed in</p></article>
+            <article className="dashboard-card"><p className="eyebrow">Successful sign-ins</p><h2>{overview.totals.successful_logins}</h2><p>{overview.totals.recent_logins} accounts active in the last 30 days</p></article>
             <article className="dashboard-card"><p className="eyebrow">Donor availability</p><h2>{overview.totals.available_donors} available donors</h2></article>
             <article className="dashboard-card"><p className="eyebrow">Requests</p><h2>{overview.totals.open_requests} open requests</h2></article>
           </div>
@@ -127,6 +160,34 @@ export default function AdminPage() {
                 ))}
               </div>
             ) : <div className="empty-state">No open requests.</div>}
+          </div>
+          <div className="dashboard-card dashboard-card-spaced">
+            <h2>Community accounts</h2>
+            <p>Contact and account details are only available to allowlisted administrators.</p>
+            {overview.accounts.length ? (
+              <div className="admin-account-list">
+                {overview.accounts.map((account) => (
+                  <article className="admin-account" key={account.id}>
+                    <div className="admin-account-heading">
+                      <div>
+                        <h3>{account.name}</h3>
+                        <span className="status-pill">{account.status}</span>
+                      </div>
+                      <span className="admin-account-type">{account.user_type}</span>
+                    </div>
+                    <dl>
+                      <div><dt>Email</dt><dd><a href={`mailto:${account.email}`}>{account.email}</a></dd></div>
+                      {account.phone && <div><dt>Phone</dt><dd><a href={`tel:${account.phone}`}>{account.phone}</a></dd></div>}
+                      {account.blood_group && <div><dt>Blood group</dt><dd>{account.blood_group}</dd></div>}
+                      <div><dt>Location</dt><dd>{account.city}{account.state ? `, ${account.state}` : ""}</dd></div>
+                      <div><dt>Successful sign-ins</dt><dd>{account.login_count}</dd></div>
+                      <div><dt>Last sign-in</dt><dd>{account.last_login_at ? new Date(account.last_login_at).toLocaleString() : "Not yet"}</dd></div>
+                      <div><dt>Joined</dt><dd>{new Date(account.created_at).toLocaleDateString()}</dd></div>
+                    </dl>
+                  </article>
+                ))}
+              </div>
+            ) : <div className="empty-state">No community accounts yet.</div>}
           </div>
         </>
       )}

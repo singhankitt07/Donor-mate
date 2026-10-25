@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import SiteHeader from "./site-header";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -13,12 +14,6 @@ export const metadata: Metadata = {
   },
 };
 
-const links = [
-  { href: "/find-donors", label: "Find donors" },
-  { href: "/request", label: "Request blood" },
-  { href: "/about", label: "How it works" },
-];
-
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -27,31 +22,7 @@ export default function RootLayout({
   return (
     <html lang="en-IN">
       <body>
-        <header className="site-header">
-          <div className="header-inner">
-            <Link className="brand" href="/" aria-label="Donor Mate home">
-              <span className="brand-mark" aria-hidden="true">+</span>
-              <span>donor<span className="brand-accent">mate</span></span>
-            </Link>
-            <nav className="main-nav" aria-label="Main navigation">
-              {links.map((link) => (
-                <Link key={link.href} href={link.href}>{link.label}</Link>
-              ))}
-            </nav>
-            <details className="mobile-nav">
-              <summary aria-label="Open navigation">Menu</summary>
-              <nav aria-label="Mobile navigation">
-                {links.map((link) => (
-                  <Link key={link.href} href={link.href}>{link.label}</Link>
-                ))}
-              </nav>
-            </details>
-            <div className="header-actions">
-              <Link className="button button-quiet header-login" href="/login">Log in</Link>
-              <Link className="button button-primary header-join" href="/register">Join the community</Link>
-            </div>
-          </div>
-        </header>
+        <SiteHeader />
         <main>{children}</main>
         <footer className="site-footer">
           <div className="footer-inner">

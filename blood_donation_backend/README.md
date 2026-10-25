@@ -17,7 +17,9 @@ The API creates the required schema and applies additive changes at startup. Do 
 
 The Next.js website proxies API calls server-side so session cookies remain first-party. Configure the exact deployed website origin in `WEB_ORIGINS`; do not use `*` for credentialed access. For Vercel preview deployments, explicitly add each origin that should be allowed.
 
-Admin access is granted only to emails listed in `ADMIN_EMAILS`. Donor and organization accounts require administrator approval before they can appear in searches. Donors must also explicitly enable availability and approximate-location sharing.
+Admin access is granted only to emails listed in `ADMIN_EMAILS`. The administrator dashboard shows account totals by type, successful sign-ins, and a limited account directory; it does not expose passwords, medical reports, street addresses, or precise location coordinates. Successful sign-ins and each account's most recent sign-in are recorded from the deployment that adds those fields onward.
+
+Donor and organization accounts require administrator approval before they can appear in searches. Donors must also explicitly enable availability and approximate-location sharing.
 
 Notifications are in-app only. Email and SMS providers are not configured.
 

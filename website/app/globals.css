@@ -154,6 +154,9 @@ h1, h2 { font-family: "Segoe UI", Arial, sans-serif; letter-spacing: -2px; }
 .dashboard-header { display: flex; align-items: end; justify-content: space-between; gap: 15px; }
 .dashboard-header .page-heading { margin-bottom: 20px; }
 .dashboard-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.admin-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.admin-stats .dashboard-card h2 { margin-bottom: 5px; font-size: 25px; }
+.admin-stats .dashboard-card p:last-child { margin-bottom: 0; }
 .dashboard-card { padding: 22px; border: 1px solid var(--line); border-radius: 9px; background: white; }
 .dashboard-card-spaced { margin-top: 18px; }
 .dashboard-card h2 { margin: 0 0 12px; font: 700 17px "Segoe UI", Arial, sans-serif; letter-spacing: -.4px; }
@@ -164,6 +167,16 @@ h1, h2 { font-family: "Segoe UI", Arial, sans-serif; letter-spacing: -2px; }
 .status-pill { display: inline-flex; align-items: center; border-radius: 20px; padding: 4px 9px; background: #eef3ee; color: #42614e; font-size: 10px; font-weight: 700; text-transform: capitalize; }
 .empty-state { padding: 20px; border: 1px dashed #dfe2df; border-radius: 7px; color: #758079; text-align: center; font-size: 12px; }
 .admin-actions { display: flex; gap: 8px; }
+.admin-account-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.admin-account { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 8px; }
+.admin-account-heading { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.admin-account-heading h3 { margin: 0 0 7px; font-size: 14px; }
+.admin-account-type { color: var(--muted); font-size: 11px; }
+.admin-account dl { margin: 15px 0 0; display: grid; gap: 8px; }
+.admin-account dl > div { display: grid; grid-template-columns: minmax(100px, .7fr) 1.3fr; gap: 12px; font-size: 11px; }
+.admin-account dt { color: var(--muted); }
+.admin-account dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.admin-account a { color: var(--rose-dark); text-decoration: underline; }
 .button-small { min-height: 33px; padding: 0 10px; font-size: 11px; }
 .about-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .about-card { padding: 23px; border: 1px solid var(--line); border-radius: 8px; }
@@ -247,6 +260,7 @@ h1, h2 { font-family: "Segoe UI", Arial, sans-serif; letter-spacing: -2px; }
   .page-heading h1 { font-size: 38px; letter-spacing: -1.3px; }
   .form-card { padding: 18px; }
   .form-grid, .dashboard-grid, .about-grid { grid-template-columns: 1fr; }
+  .admin-account-list { grid-template-columns: 1fr; }
   .field-full { grid-column: auto; }
   .dashboard-header { align-items: start; flex-direction: column; }
   .result-card { padding: 13px; gap: 10px; }

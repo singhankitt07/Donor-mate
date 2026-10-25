@@ -3,7 +3,7 @@ import { getPool } from "../config/db.js";
 export const getAdminOverview = async (_req, res) => {
   try {
     const pool = getPool();
-    const [pendingUsers, openRequests, totals] = await Promise.all([
+    const [pendingUsers, openRequests, accounts, totals] = await Promise.all([
       pool.query(
         `SELECT id, name, email, user_type, city, state, created_at
          FROM users
@@ -19,8 +19,24 @@ export const getAdminOverview = async (_req, res) => {
          LIMIT 50`,
       ),
       pool.query(
+        `SELECT id, name, email, phone, user_type, blood_group, city, state,
+                status, login_count, last_login_at, created_at
+         FROM users
+         ORDER BY created_at DESC
+         LIMIT 200`,
+      ),
+      pool.query(
         `SELECT
            (SELECT COUNT(*) FROM users) AS accounts,
+           (SELECT COUNT(*) FROM users WHERE user_type = 'Donor') AS donors,
+           (SELECT COUNT(*) FROM users WHERE user_type = 'Donor' AND login_count > 0) AS donor_logins,
+           (SELECT COUNT(*) FROM users WHERE user_type = 'Patient') AS recipients,
+           (SELECT COUNT(*) FROM users WHERE user_type = 'Patient' AND login_count > 0) AS recipient_logins,
+           (SELECT COUNT(*) FROM users WHERE user_type IN ('Hospital', 'Organization')) AS organizations,
+           (SELECT COUNT(*) FROM users WHERE user_type IN ('Hospital', 'Organization') AND login_count > 0) AS organization_logins,
+           (SELECT COUNT(*) FROM users WHERE login_count > 0) AS logged_in_accounts,
+           (SELECT COALESCE(SUM(login_count), 0) FROM users) AS successful_logins,
+           (SELECT COUNT(*) FROM users WHERE last_login_at >= NOW() - INTERVAL '30 days') AS recent_logins,
            (SELECT COUNT(*) FROM users WHERE user_type = 'Donor' AND available = true AND status = 'active') AS available_donors,
            (SELECT COUNT(*) FROM blood_requests WHERE status = 'open') AS open_requests`,
       ),
@@ -28,6 +44,7 @@ export const getAdminOverview = async (_req, res) => {
     return res.status(200).json({
       pendingUsers: pendingUsers.rows,
       openRequests: openRequests.rows,
+      accounts: accounts.rows,
       totals: totals.rows[0],
     });
   } catch (error) {

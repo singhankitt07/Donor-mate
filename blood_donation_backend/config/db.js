@@ -63,6 +63,8 @@ export const connectDB = async () => {
         ALTER TABLE users ADD COLUMN IF NOT EXISTS country TEXT;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS available BOOLEAN NOT NULL DEFAULT false;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS location_shared BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS login_count INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
         ALTER TABLE users ALTER COLUMN latitude DROP DEFAULT;
         ALTER TABLE users ALTER COLUMN longitude DROP DEFAULT;
         ALTER TABLE users ALTER COLUMN latitude DROP NOT NULL;

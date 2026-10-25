@@ -131,3 +131,16 @@ test("login rejects untrusted browser origins", async () => {
   assert.equal(response.status, 403);
   assert.deepEqual(await response.json(), { message: "Request origin is not allowed." });
 });
+
+test("login rejects missing credentials before accessing the database", async () => {
+  const response = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost:3001",
+    },
+    body: JSON.stringify({ email: "", password: "" }),
+  });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { message: "Email and password are required" });
+});

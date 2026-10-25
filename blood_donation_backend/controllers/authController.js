@@ -4,6 +4,7 @@ import { uploadFileToS3 } from "../utils/s3Client.util.js";
 import {
   createSession,
   expiredSessionCookie,
+  isAdminEmail,
   sessionCookie,
 } from "../utils/session.js";
 import { isIndianPostalCode, isIndianRegion } from "../utils/india.js";
@@ -173,11 +174,25 @@ export const login = async (req, res) => {
       return res.status(403).json({ message: "This account is currently unavailable." });
     }
 
-    const user = toUser(row);
+    const session = createSession(toUser(row));
+    const { rows: updatedRows } = await getPool().query(
+      `UPDATE users
+       SET login_count = login_count + 1, last_login_at = NOW()
+       WHERE id = $1 AND status <> 'suspended'
+       RETURNING *`,
+      [row.id],
+    );
+    if (!updatedRows[0]) {
+      return res.status(403).json({ message: "This account is currently unavailable." });
+    }
+    const user = toUser(updatedRows[0]);
     const secure =
       req.secure || req.headers["x-forwarded-proto"] === "https";
-    res.setHeader("Set-Cookie", sessionCookie(createSession(user), secure));
-    res.status(200).json({ message: "Login successful", user });
+    res.setHeader("Set-Cookie", sessionCookie(session, secure));
+    res.status(200).json({
+      message: "Login successful",
+      user: { ...user, isAdmin: isAdminEmail(user.email) },
+    });
   } catch (error) {
     if (error.message === "SESSION_SECRET must contain at least 32 characters.") {
       return res.status(503).json({ message: "Account sign-in is not configured yet." });
@@ -225,7 +240,10 @@ export const getCurrentUser = async (req, res) => {
       );
       return res.status(401).json({ message: "Please log in to continue." });
     }
-    return res.status(200).json({ user: toUser(rows[0]) });
+    const user = toUser(rows[0]);
+    return res.status(200).json({
+      user: { ...user, isAdmin: isAdminEmail(user.email) },
+    });
   } catch (error) {
     console.error("Get Current User Error:", error.message);
     return res.status(500).json({ message: "Server error" });

@@ -11,6 +11,7 @@ export type User = {
   locationShared: boolean;
   latitude: string | null;
   longitude: string | null;
+  isAdmin?: boolean;
 };
 
 export type DonorMatch = {
