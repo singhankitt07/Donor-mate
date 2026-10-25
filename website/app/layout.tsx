@@ -6,6 +6,11 @@ export const metadata: Metadata = {
   title: "Donor Mate | Blood donation, closer to care",
   description:
     "A community platform to connect blood donors, people in need, and care organizations across India.",
+  icons: {
+    icon: [{ url: "/icon.svg", type: "image/svg+xml" }],
+    shortcut: "/icon.svg",
+    apple: "/icon.svg",
+  },
 };
 
 const links = [
