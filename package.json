@@ -2,11 +2,14 @@
   "name": "donor-mate",
   "private": true,
   "workspaces": [
-    "blood_donation_backend"
+    "blood_donation_backend",
+    "website"
   ],
   "scripts": {
     "api": "npm --workspace backend start",
     "test:api": "npm --workspace backend test",
-    "migrate:neon": "npm --workspace backend run migrate:mongo-to-neon"
+    "dev": "npm --workspace website run dev",
+    "build": "npm --workspace website run build",
+    "start": "npm --workspace website run start"
   }
 }

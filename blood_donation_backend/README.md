@@ -1,38 +1,26 @@
 # Donor Mate API
 
-This Express API uses Neon PostgreSQL. Configure `DATABASE_URL` with the Neon connection string (including TLS) in the deployment environment. The server creates the required tables at startup and exposes `GET /health` to report API/database readiness. Never commit database credentials or add them to source files.
+The Express API uses Neon PostgreSQL and is deployed separately from the Next.js website. It provides account sessions, donor search, blood requests, in-app notifications, and administrator review endpoints.
 
 ## Local development
 
-1. Create a PostgreSQL database and set `DATABASE_URL` in a local `.env` file.
-2. Run `npm install`.
-3. Start the API with `npm start`.
-4. Verify `GET http://localhost:3000/health` returns HTTP 200 and `"database": "connected"`.
+1. Copy `.env.example` to `.env`.
+2. Set `DATABASE_URL` to a Neon PostgreSQL connection string.
+3. Replace `SESSION_SECRET` with a unique random secret of at least 32 characters.
+4. Set `WEB_ORIGINS=http://localhost:3001` and configure `ADMIN_EMAILS` as a comma-separated allowlist.
+5. From the repository root run `npm install`, then `npm run api`.
+6. Check `GET http://localhost:3000/health`.
 
-Build the Flutter web app for a deployment with:
+The API creates the required schema and applies additive changes at startup. Do not commit `.env`, database credentials, or session secrets.
 
-```text
-flutter build web --release --dart-define=API_BASE_URL=https://your-api-host
-```
+## Website integration
 
-The static site output is `blood_donation/build/web`. Configure Vercel to publish that output; the API host must be deployed separately with its own `DATABASE_URL`.
+The Next.js website proxies API calls server-side so session cookies remain first-party. Configure the exact deployed website origin in `WEB_ORIGINS`; do not use `*` for credentialed access. For Vercel preview deployments, explicitly add each origin that should be allowed.
 
-## Migrating existing MongoDB data
+Admin access is granted only to emails listed in `ADMIN_EMAILS`. Donor and organization accounts require administrator approval before they can appear in searches. Donors must also explicitly enable availability and approximate-location sharing.
 
-The one-time migration copies the `users`, `bloodrequests`, and `donationreqs` collections from the legacy `bloodDb` database. It preserves MongoDB document IDs, password hashes, and timestamps. It only inserts IDs not already in Neon, so rerunning it does not overwrite records already migrated.
+Notifications are in-app only. Email and SMS providers are not configured.
 
-1. Rotate the MongoDB credential previously used by the backend before using the source database again.
-2. Set `MONGO_URL` to the rotated MongoDB connection string and `DATABASE_URL` to the Neon connection string in a private local `.env` file. Do not commit that file or paste credentials into chat.
-3. Run `npm run migrate:mongo-to-neon` and check the per-collection inserted/skipped counts.
-4. Verify the destination data and the deployed API before switching clients away from the old backend.
-5. Keep the old database intact until the Neon deployment and migrated records have been verified.
+## Vercel API
 
-`MONGO_URL` is only used by the migration script; the running API requires only `DATABASE_URL`.
-
-## Deployment
-
-Set `DATABASE_URL` as a server-side environment variable for the API deployment. Do not bundle it into the Flutter app. The Flutter web app and this API are separate deployments; configure the app to use the deployed API URL and configure the API host for the app's allowed origins before release.
-
-### Vercel API
-
-The Vercel project root is `blood_donation_backend/`. The `api/[...path].js` function initializes the database before forwarding requests to Express. Health check: `/api/health`. Keep deployment protection enabled until the data migration and client cutover are verified; production deployment secrets must include `DATABASE_URL`.
+Set the Vercel project root to `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS`, and `ADMIN_EMAILS` as server-side project environment variables. Health check: `/api/health`.

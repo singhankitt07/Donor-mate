@@ -1,6 +1,13 @@
 import bcrypt from "bcryptjs";
 import { getPool } from "../config/db.js";
 import { uploadFileToS3 } from "../utils/s3Client.util.js";
+import {
+  createSession,
+  expiredSessionCookie,
+  sessionCookie,
+} from "../utils/session.js";
+import { isIndianPostalCode, isIndianRegion } from "../utils/india.js";
+import { BLOOD_GROUPS } from "../utils/bloodCompatibility.js";
 
 const toUser = (row) => ({
   _id: row.id,
@@ -19,6 +26,11 @@ const toUser = (row) => ({
   latitude: row.latitude,
   longitude: row.longitude,
   status: row.status,
+  available: row.available,
+  locationShared: row.location_shared,
+  state: row.state,
+  postalCode: row.postal_code,
+  country: row.country,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -37,13 +49,48 @@ export const signup = async (req, res) => {
     medicalReport,
     city,
     address,
+    state,
+    postalCode,
+    country,
     latitude,
     longitude,
+    locationShared = false,
     userType,
-  } = req.body;
+  } = req.body ?? {};
+  const normalizedEmail =
+    typeof email === "string" ? email.trim().toLowerCase() : "";
+  const normalizedPhone =
+    phone == null ? null : String(phone).replace(/[\s()-]/g, "");
+  const supportedUserTypes = ["Donor", "Hospital", "Patient", "Organization"];
+  const shareLocation = locationShared === true;
+  const parsedLatitude = shareLocation ? Number(latitude) : null;
+  const parsedLongitude = shareLocation ? Number(longitude) : null;
 
-  if (!name || !email || !password || !userType || !city || !address) {
-    return res.status(400).json({ message: "Missing required fields" });
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) ||
+    typeof password !== "string" ||
+    password.length < 8 ||
+    !supportedUserTypes.includes(userType) ||
+    typeof city !== "string" ||
+    !city.trim() ||
+    !isIndianRegion(state) ||
+    !isIndianPostalCode(postalCode) ||
+    country !== "India" ||
+    termsCondations !== true ||
+    (userType === "Donor" && !BLOOD_GROUPS.includes(bloodGroup)) ||
+    (normalizedPhone !== null &&
+      !/^(?:\+91)?[6-9]\d{9}$/.test(normalizedPhone)) ||
+    (shareLocation &&
+      (!Number.isFinite(parsedLatitude) ||
+        !Number.isFinite(parsedLongitude) ||
+        parsedLatitude < 6.5 ||
+        parsedLatitude > 37.5 ||
+        parsedLongitude < 68 ||
+        parsedLongitude > 98))
+  ) {
+    return res.status(400).json({ message: "Please check the required India-based registration fields." });
   }
 
   try {
@@ -52,25 +99,35 @@ export const signup = async (req, res) => {
       `INSERT INTO users (
         name, email, age, blood_group, gender, phone, password,
         terms_condations, profile_picture, medical_report, city, address,
-        latitude, longitude, user_type
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        state, postal_code, country, latitude, longitude, location_shared,
+        available, status, user_type
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, false, $19, $20)
       RETURNING *`,
       [
-        name,
-        email,
+        name.trim(),
+        normalizedEmail,
         age ? Number(age) : null,
         bloodGroup ?? null,
         gender ?? null,
-        phone == null ? null : String(phone),
+        normalizedPhone,
         passwordHash,
-        termsCondations ?? null,
+        true,
         profilePicture ??
           "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQIf4R5qPKHPNMyAqV-FjS_OTBB8pfUV29Phg&s",
         medicalReport ?? null,
-        city,
-        address,
-        latitude == null ? "12.971656789" : String(latitude),
-        longitude == null ? "77.59456789" : String(longitude),
+        city.trim(),
+        typeof address === "string" && address.trim()
+          ? address.trim()
+          : `${city.trim()}, ${state.trim()} ${postalCode}`,
+        state.trim(),
+        String(postalCode),
+        "India",
+        shareLocation ? String(Math.round(parsedLatitude * 100) / 100) : null,
+        shareLocation ? String(Math.round(parsedLongitude * 100) / 100) : null,
+        shareLocation,
+        ["Donor", "Hospital", "Organization"].includes(userType)
+          ? "pending"
+          : "active",
         userType,
       ],
     );
@@ -83,8 +140,8 @@ export const signup = async (req, res) => {
         name: user.name,
         email: user.email,
         userType: user.userType,
+        status: user.status,
         city: user.city,
-        address: user.address,
         createdAt: user.createdAt,
       },
     });
@@ -99,22 +156,32 @@ export const signup = async (req, res) => {
 
 export const login = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body ?? {};
     if (!email || !password) {
       return res.status(400).json({ message: "Email and password are required" });
     }
 
     const { rows } = await getPool().query(
       "SELECT * FROM users WHERE email = $1",
-      [email],
+      [String(email).trim().toLowerCase()],
     );
     const row = rows[0];
     if (!row || !(await bcrypt.compare(password, row.password))) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
+    if (row.status === "suspended") {
+      return res.status(403).json({ message: "This account is currently unavailable." });
+    }
 
-    res.status(200).json({ message: "Login successful", user: toUser(row) });
+    const user = toUser(row);
+    const secure =
+      req.secure || req.headers["x-forwarded-proto"] === "https";
+    res.setHeader("Set-Cookie", sessionCookie(createSession(user), secure));
+    res.status(200).json({ message: "Login successful", user });
   } catch (error) {
+    if (error.message === "SESSION_SECRET must contain at least 32 characters.") {
+      return res.status(503).json({ message: "Account sign-in is not configured yet." });
+    }
     console.error("Login Error:", error.message);
     res.status(500).json({ message: "Server error" });
   }
@@ -123,8 +190,8 @@ export const login = async (req, res) => {
 export const getUserById = async (req, res) => {
   try {
     const { userId } = req.params;
-    if (!userId) {
-      return res.status(400).json({ message: "User ID is required" });
+    if (!userId || req.user.id !== userId) {
+      return res.status(403).json({ message: "You can only view your own profile." });
     }
 
     const { rows } = await getPool().query(
@@ -142,6 +209,62 @@ export const getUserById = async (req, res) => {
   } catch (error) {
     console.error("Get User Error:", error.message);
     res.status(500).json({ message: "Server error" });
+  }
+};
+
+export const getCurrentUser = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      "SELECT * FROM users WHERE id = $1",
+      [req.user.id],
+    );
+    if (!rows[0] || rows[0].status === "suspended") {
+      res.setHeader(
+        "Set-Cookie",
+        expiredSessionCookie(req.secure || req.headers["x-forwarded-proto"] === "https"),
+      );
+      return res.status(401).json({ message: "Please log in to continue." });
+    }
+    return res.status(200).json({ user: toUser(rows[0]) });
+  } catch (error) {
+    console.error("Get Current User Error:", error.message);
+    return res.status(500).json({ message: "Server error" });
+  }
+};
+
+export const logout = (req, res) => {
+  const secure =
+    req.secure || req.headers["x-forwarded-proto"] === "https";
+  res.setHeader("Set-Cookie", expiredSessionCookie(secure));
+  res.status(200).json({ message: "Logged out successfully." });
+};
+
+export const updateProfile = async (req, res) => {
+  const { city, state, postalCode } = req.body ?? {};
+  if (
+    typeof city !== "string" ||
+    !city.trim() ||
+    !isIndianRegion(state) ||
+    !isIndianPostalCode(postalCode)
+  ) {
+    return res.status(400).json({ message: "Enter a valid city, Indian state, and six-digit PIN code." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `UPDATE users
+       SET city = $1, state = $2, postal_code = $3, country = 'India',
+           updated_at = NOW()
+       WHERE id = $4
+       RETURNING *`,
+      [city.trim(), state.trim(), String(postalCode), req.user.id],
+    );
+    if (!rows[0]) {
+      return res.status(404).json({ message: "Account not found." });
+    }
+    return res.status(200).json({ user: toUser(rows[0]) });
+  } catch (error) {
+    console.error("Update Profile Error:", error.message);
+    return res.status(500).json({ message: "Unable to update your profile right now." });
   }
 };
 

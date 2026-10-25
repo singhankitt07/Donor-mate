@@ -46,12 +46,27 @@ export const connectDB = async () => {
           user_type TEXT NOT NULL CHECK (user_type IN ('Donor', 'Hospital', 'Patient', 'Organization', 'Other')),
           city TEXT NOT NULL,
           address TEXT NOT NULL,
-          latitude TEXT NOT NULL DEFAULT '12.971656789',
-          longitude TEXT NOT NULL DEFAULT '77.59456789',
+          state TEXT,
+          postal_code TEXT,
+          country TEXT NOT NULL DEFAULT 'India',
+          available BOOLEAN NOT NULL DEFAULT false,
+          location_shared BOOLEAN NOT NULL DEFAULT false,
+          latitude TEXT,
+          longitude TEXT,
           status TEXT NOT NULL DEFAULT 'active',
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS state TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS postal_code TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS country TEXT;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS available BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS location_shared BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE users ALTER COLUMN latitude DROP DEFAULT;
+        ALTER TABLE users ALTER COLUMN longitude DROP DEFAULT;
+        ALTER TABLE users ALTER COLUMN latitude DROP NOT NULL;
+        ALTER TABLE users ALTER COLUMN longitude DROP NOT NULL;
 
         CREATE TABLE IF NOT EXISTS blood_requests (
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
@@ -62,24 +77,44 @@ export const connectDB = async () => {
           time TEXT NOT NULL,
           blood_group TEXT NOT NULL,
           location TEXT NOT NULL,
+          state TEXT,
+          postal_code TEXT,
           note TEXT,
           requested_by TEXT,
+          contact_shared BOOLEAN NOT NULL DEFAULT false,
+          status TEXT NOT NULL DEFAULT 'open',
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
-        CREATE TABLE IF NOT EXISTS donation_requests (
+        ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS state TEXT;
+        ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS postal_code TEXT;
+        ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS contact_shared BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'open';
+
+        CREATE TABLE IF NOT EXISTS notifications (
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
-          name TEXT NOT NULL,
-          location TEXT NOT NULL,
-          phone TEXT NOT NULL,
-          blood_type TEXT NOT NULL,
-          donation_date TEXT NOT NULL,
-          donation_time TEXT NOT NULL,
-          note TEXT,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          request_id TEXT REFERENCES blood_requests(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          read_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        CREATE INDEX IF NOT EXISTS users_donor_search_idx
+          ON users (state, blood_group)
+          WHERE user_type = 'Donor' AND available = true AND location_shared = true AND status = 'active';
+        CREATE INDEX IF NOT EXISTS users_donor_group_search_idx
+          ON users (blood_group)
+          WHERE user_type = 'Donor' AND available = true AND location_shared = true AND status = 'active';
+        CREATE INDEX IF NOT EXISTS blood_requests_status_created_idx
+          ON blood_requests (status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS blood_requests_state_group_idx
+          ON blood_requests (state, blood_group, created_at DESC)
+          WHERE status = 'open' AND contact_shared = true;
+        CREATE INDEX IF NOT EXISTS notifications_user_created_idx
+          ON notifications (user_id, created_at DESC);
       `)
       .then(() => {
         console.log("Neon PostgreSQL schema is ready.");

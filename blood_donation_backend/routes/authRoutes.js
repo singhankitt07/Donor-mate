@@ -1,10 +1,24 @@
 import express from "express";
-import { signup,login,getUserById } from "../controllers/authController.js";
+import {
+  getCurrentUser,
+  getUserById,
+  login,
+  logout,
+  signup,
+  updateProfile,
+} from "../controllers/authController.js";
+import {
+  requireAllowedOrigin,
+  requireAuth,
+} from "../middleware/authenticate.js";
 
 const router = express.Router();
 
-router.post("/signup", signup);
-router.post("/login",login);
-router.get("/getuser/:userId",getUserById);
+router.post("/signup", requireAllowedOrigin, signup);
+router.post("/login", requireAllowedOrigin, login);
+router.post("/logout", requireAuth, logout);
+router.get("/me", requireAuth, getCurrentUser);
+router.patch("/me/profile", requireAuth, updateProfile);
+router.get("/getuser/:userId", requireAuth, getUserById);
 
 export default router;

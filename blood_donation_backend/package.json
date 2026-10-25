@@ -6,7 +6,6 @@
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "migrate:mongo-to-neon": "node scripts/migrate-mongo-to-neon.js",
     "test": "node --test"
   },
   "keywords": [],
@@ -19,9 +18,8 @@
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "mongodb": "^6.15.0",
-    "pg": "^8.13.3",
     "multer": "^2.0.2",
+    "pg": "^8.13.3",
     "sharp": "^0.35.5"
   }
 }

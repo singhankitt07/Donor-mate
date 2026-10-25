@@ -11,22 +11,15 @@ Thumbs.db
 
 # Dependencies and generated files
 **/node_modules/
-**/.dart_tool/
-**/.pub-cache/
-**/.flutter-plugins
-**/.flutter-plugins-dependencies
+**/.next/
+**/out/
+*.tsbuildinfo
 **/build/
-**/DerivedData/
-**/.gradle/
-**/Pods/
 **/__pycache__/
 **/.venv/
 **/venv/
 **/coverage/
 **/uploads/
-
-# Local donor data can contain personal and health information.
-Blood-donation-match/blood_data.csv
 
 # Local tooling
 .idea/

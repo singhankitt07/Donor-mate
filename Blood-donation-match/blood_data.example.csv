@@ -1,4 +1,0 @@
-Name,Gender,Blood Group,Last Donation Date,Total Donations,Age,Health Conditions,Location,Availability,Required Blood Group,Urgency Level,Location (Latitude),Location (Longitude),Preferred Distance,Compatibility Score,Historical Matching Success Rate,Time to Fulfill Request,Donor Response Time,Donation Frequency,Successful Donations by Donor
-Sample Donor A,Female,O+,01-Jan-20,4,29,Healthy,Hyderabad,Available,AB+,Low,17.3850,78.4867,5,1,80,15,30,8,3
-Sample Donor B,Male,A-,01-Jan-20,2,34,Healthy,Hyderabad,Available,AB+,Low,17.3900,78.4900,5,1,75,20,45,8,2
-Sample Donor C,Other,B+,01-Jan-20,1,25,Healthy,Hyderabad,Unavailable,AB+,Low,17.3810,78.4830,5,1,70,25,60,8,1
