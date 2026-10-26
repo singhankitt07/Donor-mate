@@ -31,6 +31,6 @@ The public `/api/home/impact` endpoint returns aggregate counts only. Email, SMS
 
 ## Vercel API
 
-Set the Vercel project root to `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS`, and `ADMIN_EMAILS` as server-side project environment variables. Health check: `/api/health`.
+Set the Vercel project root to `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS`, and `ADMIN_EMAILS` as server-side project environment variables. `vercel.json` routes API paths through one dispatcher so nested Express endpoints work without exceeding Vercel's serverless-function limit. Health check: `/api/health`.
 
 Startup applies additive schema changes for availability confirmation, request expiry, donor responses, and safety reports. Deploy the API when shipping website changes that depend on these fields and routes.
