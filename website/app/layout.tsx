@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { Analytics } from "@vercel/analytics/next";
 import SiteHeader from "./site-header";
 import "./globals.css";
 
@@ -43,6 +44,7 @@ export default function RootLayout({
             <p className="footer-note">For emergencies, contact your local hospital or emergency services.</p>
           </div>
         </footer>
+        <Analytics />
       </body>
     </html>
   );
