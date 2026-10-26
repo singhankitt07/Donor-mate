@@ -458,7 +458,7 @@ export default function ChatPage() {
                 <span className="chat-avatar" aria-hidden="true">
                   {activeConversation.kind === "community" ? "✦" : activeConversation.name.slice(0, 1).toUpperCase()}
                 </span>
-                <span>
+                <span className="chat-panel-copy">
                   <b>{activeConversation.name}</b>
                   <small>
                     {activeConversation.kind === "community" ? "Shared community room" : "Private conversation"}
