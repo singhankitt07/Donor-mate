@@ -8,6 +8,7 @@ export type User = {
   postalCode: string | null;
   status: string;
   available: boolean;
+  availabilityConfirmedAt: string | null;
   locationShared: boolean;
   latitude: string | null;
   longitude: string | null;
@@ -25,7 +26,7 @@ export type DonorMatch = {
 export type BloodRequest = {
   id: string;
   patientName: string;
-  phone: string;
+  phone?: string;
   units: string;
   date: string;
   time: string;
@@ -34,6 +35,22 @@ export type BloodRequest = {
   state: string | null;
   postalCode: string | null;
   status: string;
+  expiresAt: string;
+  createdAt: string;
+  responseStatus?: "interested" | "accepted" | "declined" | null;
+};
+
+export type RequestResponse = {
+  id: string;
+  requestId: string;
+  status: "interested" | "accepted" | "declined";
+  requestStatus: string;
+  bloodGroup: string;
+  location: string;
+  donorName: string;
+  donorBloodGroup: string;
+  donorCity: string;
+  donorPhone: string | null;
   createdAt: string;
 };
 

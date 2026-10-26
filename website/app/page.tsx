@@ -1,4 +1,5 @@
 import Link from "next/link";
+import CommunityImpact from "./community-impact";
 
 const groups = ["A+", "A−", "B+", "B−", "O+", "O−", "AB+", "AB−"];
 
@@ -57,6 +58,8 @@ export default function HomePage() {
           <h3>Reach out with care</h3><p>Connect directly and coordinate next steps with a healthcare professional.</p>
         </div>
       </section>
+
+      <CommunityImpact />
 
       <section className="blood-groups-section">
         <div><p className="eyebrow">Every blood group matters</p><h2>Make your next step<br /><span>count.</span></h2></div>

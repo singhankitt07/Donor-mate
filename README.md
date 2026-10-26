@@ -38,9 +38,21 @@ Run backend tests with `npm run test:api` and create a production website build 
 
 ## Matching and privacy
 
-Donor matching is rules-based: blood-group compatibility, donor availability, and consented approximate location. Location coordinates are rounded before storage and are cleared when a donor pauses availability. If a search uses a state rather than device location, results are limited to that state. Blood requests notify eligible, available donors in the requester's state through the in-app notification center.
+Donor matching is rules-based: blood-group compatibility, donor availability, and consented approximate location. Location coordinates are rounded before storage and are cleared when a donor pauses availability. Donors must reconfirm availability every 30 days; stale profiles are excluded from searches until reconfirmed. If a search uses a state rather than device location, results are limited to that state.
 
-Email and SMS delivery are not configured. Donor Mate does not determine medical eligibility or replace emergency services, hospitals, or blood banks.
+Blood requests notify recently confirmed, eligible donors in the requester's state through the in-app notification center. Requests automatically expire at their requested date and time (India time). Donors can privately express interest without sharing a contact number; requesters can review interested donors and accept or decline a response. A donor's phone is shared with the requester only after acceptance. Requesters can mark their own request fulfilled or cancelled. Users can report a request for administrator review.
+
+The public home page shows aggregate counts of approved donors, fulfilled requests, and approved organizations without exposing personal information. The website includes a PWA manifest and can be installed from supported mobile browsers.
+
+Email, SMS, and WhatsApp delivery are not configured. There is no connected blood-bank directory or translated interface yet; these require a trusted data source and reviewed translations. Donor Mate does not determine medical eligibility or replace emergency services, hospitals, or blood banks.
+
+## Local verification
+
+To use an isolated PostgreSQL 17 instance without administrator privileges, run `npm run db:local:setup` once. This downloads the official EDB Windows binary archive into your user-local application data folder, initializes a loopback-only database on port 5433, and creates `blood_donation_backend/.env.pg.local` with locally generated credentials. The setup refuses to overwrite that local environment file or the existing database configuration.
+
+Use `npm run db:local:start` and `npm run api:local` to start the local API, and `npm run db:local:stop` when finished. The regular `npm run api` command and `.env` remain unchanged. For the database-backed end-to-end workflow test, start PostgreSQL and run `npm run test:api:local`; it exercises donor interest, acceptance/contact privacy, stale availability, request expiry, safety reporting, and aggregate impact, then cleans up its test accounts.
+
+Run the API unit tests with `npm run test:api`, type-check the website with `npm --workspace website run lint`, and create a production build with `npm run build`. Start the website locally with `npm run dev`.
 
 ## Deploy on Vercel
 
@@ -49,4 +61,4 @@ Deploy the website and API as separate Vercel projects from this repository:
 - Website project root: `website/`. Set `API_BASE_URL` to the deployed API origin. The website proxies API calls so session cookies remain first-party.
 - API project root: `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS` (the exact website origin), and `ADMIN_EMAILS` in the Vercel project environment. Keep secrets server-side.
 
-The API health check is `/api/health`. After deployment, verify account registration, sign-in, donor availability, request creation, and CORS using the website origin.
+The API health check is `/api/health`. After deployment, verify account registration, sign-in, donor availability confirmation, request creation and expiry, donor responses and acceptance, report moderation, and CORS using the website origin. Configure the website and API deployments together when adding database schema changes; the API applies additive migrations on startup.

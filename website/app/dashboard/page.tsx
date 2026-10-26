@@ -10,6 +10,7 @@ import {
   getApproximateLocation,
   INDIA_STATES,
   Notification,
+  RequestResponse,
   User,
 } from "@/lib/api";
 
@@ -17,12 +18,16 @@ export default function DashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [requests, setRequests] = useState<BloodRequest[]>([]);
+  const [requestResponses, setRequestResponses] = useState<RequestResponse[]>([]);
   const [matches, setMatches] = useState<BloodRequest[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [error, setError] = useState("");
   const [profileSaved, setProfileSaved] = useState("");
   const [loading, setLoading] = useState(true);
   const [updatingAvailability, setUpdatingAvailability] = useState(false);
+  const [updatingRequest, setUpdatingRequest] = useState("");
+  const [reportingRequestId, setReportingRequestId] = useState("");
+  const [reportDetails, setReportDetails] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -31,13 +36,15 @@ export default function DashboardPage() {
         const profile = await apiRequest<{ user: User }>("/api/auth/me");
         if (!active) return;
         setUser(profile.user);
-        const [requestResult, notificationResult] = await Promise.all([
+        const [requestResult, notificationResult, responseResult] = await Promise.all([
           apiRequest<{ requests: BloodRequest[] }>("/api/home/blood-requests"),
           apiRequest<{ notifications: Notification[] }>("/api/home/notifications"),
+          apiRequest<{ responses: RequestResponse[] }>("/api/home/blood-requests/responses"),
         ]);
         if (!active) return;
         setRequests(requestResult.requests);
         setNotifications(notificationResult.notifications);
+        setRequestResponses(responseResult.responses);
         if (profile.user.userType === "Donor" && profile.user.status === "active") {
           const matchResult = await apiRequest<{ requests: BloodRequest[] }>("/api/home/matching-requests");
           if (active) setMatches(matchResult.requests);
@@ -60,7 +67,10 @@ export default function DashboardPage() {
     setError("");
     setUpdatingAvailability(true);
     try {
-      if (user?.available) {
+      const staleAvailability =
+        !user?.availabilityConfirmedAt ||
+        Date.now() - new Date(user.availabilityConfirmedAt).getTime() > 30 * 24 * 60 * 60 * 1000;
+      if (user?.available && !staleAvailability) {
         await apiRequest("/api/home/availability", {
           method: "PATCH",
           body: JSON.stringify({ available: false, locationShared: false }),
@@ -78,7 +88,12 @@ export default function DashboardPage() {
             lng: location.lng,
           }),
         });
-        setUser((current) => current ? { ...current, available: true, locationShared: true } : current);
+        setUser((current) => current ? {
+          ...current,
+          available: true,
+          locationShared: true,
+          availabilityConfirmedAt: new Date().toISOString(),
+        } : current);
         const matchResult = await apiRequest<{ requests: BloodRequest[] }>("/api/home/matching-requests");
         setMatches(matchResult.requests);
       }
@@ -86,6 +101,82 @@ export default function DashboardPage() {
       setError(reason instanceof Error ? reason.message : "Availability could not be updated.");
     } finally {
       setUpdatingAvailability(false);
+    }
+  }
+
+  async function respondToRequest(requestId: string) {
+    setError("");
+    setUpdatingRequest(requestId);
+    try {
+      await apiRequest(`/api/home/blood-requests/${encodeURIComponent(requestId)}/responses`, {
+        method: "POST",
+      });
+      setMatches((current) =>
+        current.map((request) =>
+          request.id === requestId ? { ...request, responseStatus: "interested" } : request,
+        ),
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Your response could not be sent.");
+    } finally {
+      setUpdatingRequest("");
+    }
+  }
+
+  async function reviewResponse(response: RequestResponse, status: "accepted" | "declined") {
+    setError("");
+    setUpdatingRequest(response.id);
+    try {
+      await apiRequest(
+        `/api/home/blood-requests/${encodeURIComponent(response.requestId)}/responses/${encodeURIComponent(response.id)}`,
+        { method: "PATCH", body: JSON.stringify({ status }) },
+      );
+      const result = await apiRequest<{ responses: RequestResponse[] }>(
+        "/api/home/blood-requests/responses",
+      );
+      setRequestResponses(result.responses);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The donor response could not be updated.");
+    } finally {
+      setUpdatingRequest("");
+    }
+  }
+
+  async function updateRequestStatus(requestId: string, status: "fulfilled" | "cancelled") {
+    setError("");
+    setUpdatingRequest(requestId);
+    try {
+      await apiRequest(`/api/home/blood-requests/${encodeURIComponent(requestId)}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      setRequests((current) =>
+        current.map((request) => request.id === requestId ? { ...request, status } : request),
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The blood request could not be updated.");
+    } finally {
+      setUpdatingRequest("");
+    }
+  }
+
+  async function reportRequest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!reportingRequestId) return;
+    setError("");
+    setUpdatingRequest(reportingRequestId);
+    try {
+      await apiRequest(`/api/home/blood-requests/${encodeURIComponent(reportingRequestId)}/report`, {
+        method: "POST",
+        body: JSON.stringify({ details: reportDetails }),
+      });
+      setReportingRequestId("");
+      setReportDetails("");
+      setProfileSaved("Your report was sent to the Donor Mate review team.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The report could not be submitted.");
+    } finally {
+      setUpdatingRequest("");
     }
   }
 
@@ -138,6 +229,10 @@ export default function DashboardPage() {
     return <section className="content-page"><p role="status">Loading your dashboard…</p></section>;
   }
 
+  const availabilityStale =
+    !user?.availabilityConfirmedAt ||
+    Date.now() - new Date(user.availabilityConfirmedAt).getTime() > 30 * 24 * 60 * 60 * 1000;
+
   return (
     <section className="content-page">
       <div className="dashboard-header">
@@ -184,16 +279,27 @@ export default function DashboardPage() {
             <p>{user.status !== "active"
               ? "Your profile must be approved before you can appear in donor searches."
               : user.available
-                ? "You are available. Your approximate location is shared with matching searches."
+                ? availabilityStale
+                  ? "Please reconfirm your availability before your profile can appear in searches."
+                  : "You are available. Your approximate location is shared with matching searches."
                 : "You are not currently appearing in donor searches."}</p>
+            {user.available && user.availabilityConfirmedAt && (
+              <p className="form-note">Last confirmed {new Date(user.availabilityConfirmedAt).toLocaleDateString("en-IN")}.</p>
+            )}
             {user.status === "active" && (
               <button
-                className={`button ${user.available ? "button-outline" : "button-primary"}`}
+                className={`button ${user.available && !availabilityStale ? "button-outline" : "button-primary"}`}
                 type="button"
                 onClick={toggleAvailability}
                 disabled={updatingAvailability}
               >
-                {updatingAvailability ? "Updating…" : user.available ? "Pause and remove location" : "Share approximate location & become available"}
+                {updatingAvailability
+                  ? "Updating…"
+                  : user.available && !availabilityStale
+                    ? "Pause and remove location"
+                    : user.available
+                      ? "Reconfirm availability"
+                      : "Share approximate location & become available"}
               </button>
             )}
             <p className="form-note">Location is rounded before saving and is removed when you pause availability. You can change this at any time.</p>
@@ -209,9 +315,31 @@ export default function DashboardPage() {
                     <span>
                       <b>{request.bloodGroup} · {request.units} unit(s)</b><br />
                       {request.location} · {request.date} at {request.time}<br />
-                      {request.patientName} · <a href={`tel:${request.phone}`}>{request.phone}</a>
+                      {request.patientName}
                     </span>
-                    <span className="status-pill">Open</span>
+                    <div className="admin-actions">
+                      {request.responseStatus === "interested" ? (
+                        <span className="status-pill">Response sent</span>
+                      ) : request.responseStatus ? (
+                        <span className="status-pill">{request.responseStatus}</span>
+                      ) : (
+                        <button
+                          className="button button-primary button-small"
+                          type="button"
+                          disabled={updatingRequest === request.id}
+                          onClick={() => respondToRequest(request.id)}
+                        >
+                          {updatingRequest === request.id ? "Sending…" : "I can help"}
+                        </button>
+                      )}
+                      <button
+                        className="button button-outline button-small"
+                        type="button"
+                        onClick={() => { setReportingRequestId(request.id); setReportDetails(""); }}
+                      >
+                        Report
+                      </button>
+                    </div>
                   </article>
                 ))}
               </div>
@@ -219,10 +347,66 @@ export default function DashboardPage() {
           ) : requests.length ? (
             <div className="dashboard-list">
               {requests.map((request) => (
-                <article className="dashboard-row" key={request.id}>
-                  <span><b>{request.bloodGroup} · {request.units} unit(s)</b><br />{request.location} · {request.date} at {request.time}</span>
-                  <span className="status-pill">{request.status}</span>
-                </article>
+                <div className="dashboard-list" key={request.id}>
+                  <article className="dashboard-row">
+                    <span>
+                      <b>{request.bloodGroup} · {request.units} unit(s)</b><br />
+                      {request.location} · {request.date} at {request.time}
+                    </span>
+                    <div className="admin-actions">
+                      <span className="status-pill">{request.status}</span>
+                      {request.status === "open" && (
+                        <>
+                          <button
+                            className="button button-primary button-small"
+                            type="button"
+                            disabled={updatingRequest === request.id}
+                            onClick={() => updateRequestStatus(request.id, "fulfilled")}
+                          >
+                            Mark fulfilled
+                          </button>
+                          <button
+                            className="button button-outline button-small"
+                            type="button"
+                            disabled={updatingRequest === request.id}
+                            onClick={() => updateRequestStatus(request.id, "cancelled")}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </article>
+                  {requestResponses.filter((response) => response.requestId === request.id).map((response) => (
+                    <article className="dashboard-row" key={response.id}>
+                      <span>
+                        <b>{response.donorName} · {response.donorBloodGroup} donor</b><br />
+                        {response.donorCity}
+                        {response.donorPhone && <> · <a href={`tel:${response.donorPhone}`}>{response.donorPhone}</a></>}
+                      </span>
+                      {response.status === "interested" && request.status === "open" ? (
+                        <div className="admin-actions">
+                          <button
+                            className="button button-primary button-small"
+                            type="button"
+                            disabled={updatingRequest === response.id}
+                            onClick={() => reviewResponse(response, "accepted")}
+                          >
+                            Accept
+                          </button>
+                          <button
+                            className="button button-outline button-small"
+                            type="button"
+                            disabled={updatingRequest === response.id}
+                            onClick={() => reviewResponse(response, "declined")}
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      ) : <span className="status-pill">{response.status}</span>}
+                    </article>
+                  ))}
+                </div>
               ))}
             </div>
           ) : (
@@ -253,6 +437,29 @@ export default function DashboardPage() {
           <p className="form-note"><Link href="/admin">Administrator dashboard</Link> is for configured admin accounts only.</p>
         </section>
       </div>
+      {reportingRequestId && (
+        <form className="dashboard-card dashboard-card-spaced" onSubmit={reportRequest}>
+          <h2>Report a concern</h2>
+          <p>Reports are visible to Donor Mate administrators for review. Don’t include unnecessary medical details.</p>
+          <div className="field">
+            <label htmlFor="report-details">What should we review?</label>
+            <textarea
+              id="report-details"
+              value={reportDetails}
+              onChange={(event) => setReportDetails(event.target.value)}
+              minLength={10}
+              maxLength={1000}
+              required
+            />
+          </div>
+          <div className="hero-actions">
+            <button className="button button-primary" type="submit" disabled={updatingRequest === reportingRequestId}>
+              {updatingRequest === reportingRequestId ? "Sending…" : "Send report"}
+            </button>
+            <button className="button button-outline" type="button" onClick={() => setReportingRequestId("")}>Cancel</button>
+          </div>
+        </form>
+      )}
     </section>
   );
 }

@@ -51,6 +51,7 @@ export const connectDB = async () => {
           country TEXT NOT NULL DEFAULT 'India',
           available BOOLEAN NOT NULL DEFAULT false,
           location_shared BOOLEAN NOT NULL DEFAULT false,
+          availability_confirmed_at TIMESTAMPTZ,
           latitude TEXT,
           longitude TEXT,
           status TEXT NOT NULL DEFAULT 'active',
@@ -63,6 +64,7 @@ export const connectDB = async () => {
         ALTER TABLE users ADD COLUMN IF NOT EXISTS country TEXT;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS available BOOLEAN NOT NULL DEFAULT false;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS location_shared BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS availability_confirmed_at TIMESTAMPTZ;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS login_count INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
         ALTER TABLE users ALTER COLUMN latitude DROP DEFAULT;
@@ -84,6 +86,7 @@ export const connectDB = async () => {
           note TEXT,
           requested_by TEXT,
           contact_shared BOOLEAN NOT NULL DEFAULT false,
+          expires_at TIMESTAMP,
           status TEXT NOT NULL DEFAULT 'open',
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -92,7 +95,35 @@ export const connectDB = async () => {
         ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS state TEXT;
         ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS postal_code TEXT;
         ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS contact_shared BOOLEAN NOT NULL DEFAULT false;
+        ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;
         ALTER TABLE blood_requests ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'open';
+        UPDATE blood_requests
+        SET expires_at = (date || ' ' || time)::timestamp
+        WHERE expires_at IS NULL
+          AND date ~ '^\\d{4}-\\d{2}-\\d{2}$'
+          AND time ~ '^(?:[01]\\d|2[0-3]):[0-5]\\d$'
+          AND pg_input_is_valid(date || ' ' || time, 'timestamp');
+        UPDATE blood_requests
+        SET status = 'expired', updated_at = NOW()
+        WHERE status = 'open' AND expires_at IS NULL;
+        UPDATE blood_requests
+        SET status = 'expired', updated_at = NOW()
+        WHERE status = 'open'
+          AND expires_at <= (NOW() AT TIME ZONE 'Asia/Kolkata');
+
+        CREATE TABLE IF NOT EXISTS blood_request_responses (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          request_id TEXT NOT NULL REFERENCES blood_requests(id) ON DELETE CASCADE,
+          donor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'interested'
+            CHECK (status IN ('interested', 'accepted', 'declined')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (request_id, donor_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS blood_request_one_accepted_response_idx
+          ON blood_request_responses (request_id)
+          WHERE status = 'accepted';
 
         CREATE TABLE IF NOT EXISTS notifications (
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
@@ -104,6 +135,17 @@ export const connectDB = async () => {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
+        CREATE TABLE IF NOT EXISTS safety_reports (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          request_id TEXT NOT NULL REFERENCES blood_requests(id) ON DELETE CASCADE,
+          reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          details TEXT NOT NULL CHECK (length(details) BETWEEN 10 AND 1000),
+          status TEXT NOT NULL DEFAULT 'open'
+            CHECK (status IN ('open', 'reviewed', 'dismissed')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (request_id, reporter_id)
+        );
+
         CREATE INDEX IF NOT EXISTS users_donor_search_idx
           ON users (state, blood_group)
           WHERE user_type = 'Donor' AND available = true AND location_shared = true AND status = 'active';
@@ -112,14 +154,18 @@ export const connectDB = async () => {
           WHERE user_type = 'Donor' AND available = true AND location_shared = true AND status = 'active';
         CREATE INDEX IF NOT EXISTS blood_requests_status_created_idx
           ON blood_requests (status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS blood_request_responses_donor_idx
+          ON blood_request_responses (donor_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS blood_requests_state_group_idx
           ON blood_requests (state, blood_group, created_at DESC)
           WHERE status = 'open' AND contact_shared = true;
         CREATE INDEX IF NOT EXISTS notifications_user_created_idx
           ON notifications (user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS safety_reports_status_created_idx
+          ON safety_reports (status, created_at DESC);
       `)
       .then(() => {
-        console.log("Neon PostgreSQL schema is ready.");
+        console.log("PostgreSQL schema is ready.");
       })
       .catch((error) => {
         schemaPromise = undefined;

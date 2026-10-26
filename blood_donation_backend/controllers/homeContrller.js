@@ -13,21 +13,30 @@ const isIndianCoordinate = (lat, lng) =>
   lng >= 68 &&
   lng <= 98;
 
-const toRequest = (row) => ({
+const toRequest = (row, includePhone = true) => ({
   id: row.id,
   patientName: row.patient_name,
-  phone: row.phone,
+  ...(includePhone ? { phone: row.phone, postalCode: row.postal_code } : {}),
   units: row.unit,
   date: row.date,
   time: row.time,
   bloodGroup: row.blood_group,
   location: row.location,
   state: row.state,
-  postalCode: row.postal_code,
   note: row.note,
   status: row.status,
+  expiresAt: row.expires_at,
   createdAt: row.created_at,
 });
+
+const expireOpenRequests = async (pool) => {
+  await pool.query(
+    `UPDATE blood_requests
+     SET status = 'expired', updated_at = NOW()
+     WHERE status = 'open'
+       AND expires_at <= (NOW() AT TIME ZONE 'Asia/Kolkata')`,
+  );
+};
 
 export const getDonors = async (req, res) => {
   const { bloodGroup, state, lat, lng, distance = 50 } = req.body ?? {};
@@ -68,6 +77,7 @@ export const getDonors = async (req, res) => {
            AND status = 'active'
            AND available = true
            AND location_shared = true
+           AND availability_confirmed_at >= NOW() - INTERVAL '30 days'
            AND blood_group = ANY($3::text[])
        ), ranked AS (
          SELECT name, blood_group, city, state,
@@ -134,6 +144,7 @@ export const setAvailability = async (req, res) => {
            location_shared = $2,
            latitude = CASE WHEN $2 THEN $3 ELSE NULL END,
            longitude = CASE WHEN $2 THEN $4 ELSE NULL END,
+           availability_confirmed_at = CASE WHEN $1 THEN NOW() ELSE NULL END,
            updated_at = NOW()
        WHERE id = $5 AND user_type = 'Donor'
        RETURNING available, location_shared`,
@@ -213,8 +224,11 @@ export const createBloodRequest = async (req, res) => {
       `WITH new_request AS (
          INSERT INTO blood_requests (
            patient_name, phone, unit, date, time, blood_group, location,
-           state, postal_code, note, requested_by, contact_shared
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true)
+           state, postal_code, note, requested_by, contact_shared, expires_at
+         )
+         SELECT $1, $2, $3, $4::text, $5::text, $6, $7, $8, $9, $10, $11, true,
+                $4::text::date + $5::text::time
+         WHERE ($4::text::date + $5::text::time) > (NOW() AT TIME ZONE 'Asia/Kolkata')
          RETURNING *
        ), notifications_added AS (
          INSERT INTO notifications (user_id, request_id, title, message)
@@ -226,6 +240,7 @@ export const createBloodRequest = async (req, res) => {
            AND donors.status = 'active'
            AND donors.available = true
            AND donors.location_shared = true
+           AND donors.availability_confirmed_at >= NOW() - INTERVAL '30 days'
            AND LOWER(donors.state) = LOWER(new_request.state)
            AND donors.blood_group = ANY($12::text[])
          RETURNING id
@@ -247,6 +262,9 @@ export const createBloodRequest = async (req, res) => {
         compatibleDonors,
       ],
     );
+    if (!rows[0]) {
+      return res.status(400).json({ message: "Choose a request date and time in the future (India time)." });
+    }
     const notifiedCount = Number(rows[0].notified_count);
     return res.status(201).json({
       message:
@@ -263,7 +281,9 @@ export const createBloodRequest = async (req, res) => {
 
 export const getMyRequests = async (req, res) => {
   try {
-    const { rows } = await getPool().query(
+    const pool = getPool();
+    await expireOpenRequests(pool);
+    const { rows } = await pool.query(
       `SELECT * FROM blood_requests
        WHERE requested_by = $1
        ORDER BY created_at DESC
@@ -329,30 +349,274 @@ export const getMatchingRequests = async (req, res) => {
     return res.status(403).json({ message: "Your donor profile must be approved first." });
   }
   try {
-    const { rows: donorRows } = await getPool().query(
-      "SELECT blood_group, state, available, location_shared FROM users WHERE id = $1",
+    const pool = getPool();
+    await expireOpenRequests(pool);
+    const { rows: donorRows } = await pool.query(
+      "SELECT blood_group, state, available, location_shared, availability_confirmed_at FROM users WHERE id = $1",
       [req.user.id],
     );
     const donor = donorRows[0];
-    if (!donor?.available || !donor.location_shared) {
+    if (
+      !donor?.available ||
+      !donor.location_shared ||
+      !donor.availability_confirmed_at ||
+      Date.now() - new Date(donor.availability_confirmed_at).getTime() > 30 * 24 * 60 * 60 * 1000
+    ) {
       return res.status(200).json({ requests: [] });
     }
     const compatibleRequests = compatibleRecipientGroups(donor.blood_group);
-    const { rows } = await getPool().query(
-      `SELECT id, patient_name, phone, unit, date, time, blood_group,
-              location, state, postal_code, created_at
-       FROM blood_requests
-       WHERE status = 'open'
-         AND contact_shared = true
-         AND LOWER(state) = LOWER($1)
-         AND blood_group = ANY($2::text[])
-       ORDER BY created_at DESC
+    const { rows } = await pool.query(
+      `SELECT requests.id, requests.patient_name, requests.unit, requests.date,
+              requests.time, requests.blood_group,
+              split_part(requests.patient_name, ' ', 1) AS patient_name,
+              regexp_replace(requests.location, ' [1-8][0-9]{5}$', '') AS location,
+              requests.state, requests.status, requests.expires_at, requests.created_at,
+              responses.status AS response_status
+       FROM blood_requests AS requests
+       LEFT JOIN blood_request_responses AS responses
+         ON responses.request_id = requests.id AND responses.donor_id = $3
+       WHERE requests.status = 'open'
+         AND requests.contact_shared = true
+         AND LOWER(requests.state) = LOWER($1)
+         AND requests.blood_group = ANY($2::text[])
+         AND requests.expires_at > (NOW() AT TIME ZONE 'Asia/Kolkata')
+       ORDER BY requests.created_at DESC
        LIMIT 50`,
-      [donor.state, compatibleRequests],
+      [donor.state, compatibleRequests, req.user.id],
     );
-    return res.status(200).json({ requests: rows.map(toRequest) });
+    return res.status(200).json({
+      requests: rows.map((row) => ({
+        ...toRequest(row, false),
+        responseStatus: row.response_status,
+      })),
+    });
   } catch (error) {
     console.error("Get Matching Requests Error:", error.message);
     return res.status(500).json({ message: "Unable to load matching requests right now." });
+  }
+};
+
+export const respondToBloodRequest = async (req, res) => {
+  if (req.user.userType !== "Donor" || req.user.status !== "active") {
+    return res.status(403).json({ message: "Only approved donor accounts can respond to requests." });
+  }
+  try {
+    const pool = getPool();
+    await expireOpenRequests(pool);
+    const { rows: donorRows } = await pool.query(
+      "SELECT blood_group FROM users WHERE id = $1 AND status = 'active' AND user_type = 'Donor'",
+      [req.user.id],
+    );
+    const compatibleGroups = compatibleRecipientGroups(donorRows[0]?.blood_group);
+    if (!compatibleGroups.length) {
+      return res.status(403).json({ message: "Your donor profile needs an approved blood group before responding." });
+    }
+    const { rows } = await pool.query(
+      `WITH eligible_request AS (
+         SELECT requests.id, requests.requested_by
+         FROM blood_requests AS requests
+         JOIN users AS donors ON donors.id = $2
+         WHERE requests.id = $1
+           AND requests.status = 'open'
+           AND requests.contact_shared = true
+           AND requests.expires_at > (NOW() AT TIME ZONE 'Asia/Kolkata')
+           AND LOWER(requests.state) = LOWER(donors.state)
+           AND requests.blood_group = ANY($3::text[])
+           AND donors.user_type = 'Donor'
+           AND donors.status = 'active'
+           AND donors.available = true
+           AND donors.location_shared = true
+           AND donors.availability_confirmed_at >= NOW() - INTERVAL '30 days'
+       ), response_added AS (
+         INSERT INTO blood_request_responses (request_id, donor_id)
+         SELECT id, $2 FROM eligible_request
+         ON CONFLICT (request_id, donor_id) DO UPDATE
+           SET status = 'interested', updated_at = NOW()
+           WHERE blood_request_responses.status = 'declined'
+         RETURNING id, request_id, donor_id, status
+       ), notification_added AS (
+         INSERT INTO notifications (user_id, request_id, title, message)
+         SELECT eligible_request.requested_by, response_added.request_id,
+           'A donor can help',
+           'A donor has responded to your blood request. Review the response in your dashboard.'
+         FROM response_added
+         JOIN eligible_request ON eligible_request.id = response_added.request_id
+         WHERE eligible_request.requested_by IS NOT NULL
+         RETURNING id
+       )
+       SELECT id, status FROM response_added`,
+      [req.params.requestId, req.user.id, compatibleGroups],
+    );
+    if (!rows[0]) {
+      return res.status(409).json({ message: "This request is no longer open, has expired, or does not match your active donor profile." });
+    }
+    return res.status(201).json({ response: rows[0] });
+  } catch (error) {
+    console.error("Respond to Blood Request Error:", error.message);
+    return res.status(500).json({ message: "Unable to respond to this request right now." });
+  }
+};
+
+export const getMyRequestResponses = async (req, res) => {
+  try {
+    const pool = getPool();
+    await expireOpenRequests(pool);
+    const { rows } = await pool.query(
+      `SELECT responses.id, responses.request_id, responses.status, responses.created_at,
+              requests.status AS request_status, requests.blood_group, requests.location,
+              donors.name AS donor_name, donors.blood_group AS donor_blood_group,
+              donors.city AS donor_city,
+              CASE WHEN responses.status = 'accepted' THEN donors.phone END AS donor_phone
+       FROM blood_request_responses AS responses
+       JOIN blood_requests AS requests ON requests.id = responses.request_id
+       JOIN users AS donors ON donors.id = responses.donor_id
+       WHERE requests.requested_by = $1
+       ORDER BY responses.created_at DESC
+       LIMIT 100`,
+      [req.user.id],
+    );
+    return res.status(200).json({
+      responses: rows.map((row) => ({
+        id: row.id,
+        requestId: row.request_id,
+        status: row.status,
+        requestStatus: row.request_status,
+        bloodGroup: row.blood_group,
+        location: row.location,
+        donorName: row.donor_name.trim().split(/\s+/)[0],
+        donorBloodGroup: row.donor_blood_group,
+        donorCity: row.donor_city,
+        donorPhone: row.donor_phone,
+        createdAt: row.created_at,
+      })),
+    });
+  } catch (error) {
+    console.error("Get Blood Request Responses Error:", error.message);
+    return res.status(500).json({ message: "Unable to load request responses right now." });
+  }
+};
+
+export const updateBloodRequestResponse = async (req, res) => {
+  const { status } = req.body ?? {};
+  if (!["accepted", "declined"].includes(status)) {
+    return res.status(400).json({ message: "Choose whether to accept or decline this donor response." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `WITH owned_request AS (
+         SELECT id FROM blood_requests
+         WHERE id = $1 AND requested_by = $2 AND status = 'open'
+           AND expires_at > (NOW() AT TIME ZONE 'Asia/Kolkata')
+       ), updated_response AS (
+         UPDATE blood_request_responses AS responses
+         SET status = $3, updated_at = NOW()
+         FROM owned_request
+         WHERE responses.id = $4
+           AND responses.request_id = owned_request.id
+           AND responses.status = 'interested'
+         RETURNING responses.id, responses.request_id, responses.donor_id, responses.status
+       ), notification_added AS (
+         INSERT INTO notifications (user_id, request_id, title, message)
+         SELECT donor_id, request_id, 'Your donor response was reviewed',
+           CASE WHEN status = 'accepted'
+               THEN 'The requester accepted your response and can now contact you.'
+             ELSE 'The requester has closed your response.'
+           END
+         FROM updated_response
+         RETURNING id
+       )
+       SELECT id, status FROM updated_response`,
+      [req.params.requestId, req.user.id, status, req.params.responseId],
+    );
+    if (!rows[0]) {
+      return res.status(409).json({ message: "This response is no longer available to review." });
+    }
+    return res.status(200).json({ response: rows[0] });
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ message: "Another donor response has already been accepted for this request." });
+    }
+    console.error("Update Blood Request Response Error:", error.message);
+    return res.status(500).json({ message: "Unable to update this donor response right now." });
+  }
+};
+
+export const updateMyBloodRequestStatus = async (req, res) => {
+  const { status } = req.body ?? {};
+  if (!["fulfilled", "cancelled"].includes(status)) {
+    return res.status(400).json({ message: "A request can be marked fulfilled or cancelled." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `WITH updated_request AS (
+         UPDATE blood_requests
+         SET status = $1, updated_at = NOW()
+         WHERE id = $2 AND requested_by = $3 AND status = 'open'
+           AND expires_at > (NOW() AT TIME ZONE 'Asia/Kolkata')
+         RETURNING id, status
+       ), notifications_added AS (
+         INSERT INTO notifications (user_id, request_id, title, message)
+         SELECT responses.donor_id, updated_request.id, 'Blood request closed',
+           CASE WHEN updated_request.status = 'fulfilled'
+             THEN 'The requester marked this blood request as fulfilled.'
+             ELSE 'The requester cancelled this blood request.'
+           END
+         FROM blood_request_responses AS responses
+         JOIN updated_request ON updated_request.id = responses.request_id
+         WHERE responses.status IN ('interested', 'accepted')
+         RETURNING id
+       )
+       SELECT id, status FROM updated_request`,
+      [status, req.params.requestId, req.user.id],
+    );
+    if (!rows[0]) {
+      return res.status(409).json({ message: "This request is no longer open or available to update." });
+    }
+    return res.status(200).json({ request: rows[0] });
+  } catch (error) {
+    console.error("Update Blood Request Status Error:", error.message);
+    return res.status(500).json({ message: "Unable to update this blood request right now." });
+  }
+};
+
+export const reportBloodRequest = async (req, res) => {
+  const { details } = req.body ?? {};
+  if (typeof details !== "string" || details.trim().length < 10 || details.trim().length > 1000) {
+    return res.status(400).json({ message: "Please describe the concern in 10 to 1000 characters." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `INSERT INTO safety_reports (request_id, reporter_id, details)
+       SELECT id, $2, $3
+       FROM blood_requests
+       WHERE id = $1
+       RETURNING id`,
+      [req.params.requestId, req.user.id, details.trim()],
+    );
+    if (!rows[0]) {
+      return res.status(404).json({ message: "Blood request not found." });
+    }
+    return res.status(201).json({ message: "Thank you. Your report has been sent for review." });
+  } catch (error) {
+    if (error.code === "23505") {
+      return res.status(409).json({ message: "You have already reported this request." });
+    }
+    console.error("Report Blood Request Error:", error.message);
+    return res.status(500).json({ message: "Unable to submit your report right now." });
+  }
+};
+
+export const getImpactStats = async (_req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT
+         (SELECT COUNT(*) FROM users WHERE user_type = 'Donor' AND status = 'active')::int AS approved_donors,
+         (SELECT COUNT(*) FROM blood_requests WHERE status = 'fulfilled')::int AS fulfilled_requests,
+         (SELECT COUNT(*) FROM users WHERE user_type IN ('Hospital', 'Organization') AND status = 'active')::int AS approved_organizations`,
+    );
+    return res.status(200).json({ impact: rows[0] });
+  } catch (error) {
+    console.error("Get Impact Stats Error:", error.message);
+    return res.status(500).json({ message: "Unable to load community impact right now." });
   }
 };

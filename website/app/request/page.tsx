@@ -9,6 +9,17 @@ import {
   apiRequest,
 } from "@/lib/api";
 
+function indiaToday() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
 export default function RequestPage() {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -81,7 +92,8 @@ export default function RequestPage() {
           </div>
           <div className="field">
             <label htmlFor="date">Date needed</label>
-            <input id="date" name="date" type="date" required />
+            <input id="date" name="date" type="date" min={indiaToday()} required />
+            <p className="field-hint">Requests close automatically after the requested date and time (India time).</p>
           </div>
           <div className="field">
             <label htmlFor="time">Time needed</label>

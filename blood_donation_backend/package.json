@@ -6,7 +6,9 @@
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test"
+    "start:local": "node --env-file=.env.pg.local index.js",
+    "test": "node --test",
+    "test:local": "node --env-file=.env.pg.local --test"
   },
   "keywords": [],
   "author": "",

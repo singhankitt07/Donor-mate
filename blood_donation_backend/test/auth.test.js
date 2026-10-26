@@ -21,8 +21,14 @@ test("account and donor endpoints require a session", async () => {
     ["/api/auth/me", "GET"],
     ["/api/auth/me/profile", "PATCH"],
     ["/api/home/blood-requests", "POST"],
+    ["/api/home/blood-requests/responses", "GET"],
+    ["/api/home/blood-requests/request-1/responses", "POST"],
+    ["/api/home/blood-requests/request-1/responses/response-1", "PATCH"],
+    ["/api/home/blood-requests/request-1/status", "PATCH"],
+    ["/api/home/blood-requests/request-1/report", "POST"],
     ["/api/home/availability", "PATCH"],
     ["/api/admin/overview", "GET"],
+    ["/api/admin/reports/report-1/status", "PATCH"],
   ];
   for (const [path, method] of endpoints) {
     const response = await fetch(`${baseUrl}${path}`, {

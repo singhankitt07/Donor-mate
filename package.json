@@ -7,7 +7,13 @@
   ],
   "scripts": {
     "api": "npm --workspace backend start",
+    "api:local": "npm --workspace backend run start:local",
     "test:api": "npm --workspace backend test",
+    "test:api:local": "npm --workspace backend run test:local",
+    "db:local:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File blood_donation_backend/scripts/setup-local-postgres.ps1",
+    "db:local:start": "powershell -NoProfile -ExecutionPolicy Bypass -File blood_donation_backend/scripts/local-postgres.ps1 Start",
+    "db:local:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File blood_donation_backend/scripts/local-postgres.ps1 Stop",
+    "db:local:status": "powershell -NoProfile -ExecutionPolicy Bypass -File blood_donation_backend/scripts/local-postgres.ps1 Status",
     "dev": "npm --workspace website run dev",
     "build": "npm --workspace website run build",
     "start": "npm --workspace website run start"

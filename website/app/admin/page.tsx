@@ -26,6 +26,18 @@ type OpenRequest = {
   created_at: string;
 };
 
+type SafetyReport = {
+  id: string;
+  request_id: string;
+  details: string;
+  status: string;
+  created_at: string;
+  reporter_name: string;
+  patient_name: string;
+  blood_group: string;
+  location: string;
+};
+
 type Account = {
   id: string;
   name: string;
@@ -44,6 +56,7 @@ type Account = {
 type AdminOverview = {
   pendingUsers: PendingUser[];
   openRequests: OpenRequest[];
+  safetyReports: SafetyReport[];
   accounts: Account[];
   totals: {
     accounts: string;
@@ -162,6 +175,38 @@ export default function AdminPage() {
             ) : <div className="empty-state">No open requests.</div>}
           </div>
           <div className="dashboard-card dashboard-card-spaced">
+            <h2>Safety reports</h2>
+            {overview.safetyReports.length ? (
+              <div className="dashboard-list">
+                {overview.safetyReports.map((report) => (
+                  <article className="dashboard-row" key={report.id}>
+                    <span>
+                      <b>{report.blood_group} · {report.patient_name}</b><br />
+                      {report.location} · Reported by {report.reporter_name}<br />
+                      {report.details}
+                    </span>
+                    <div className="admin-actions">
+                      <button
+                        className="button button-primary button-small"
+                        type="button"
+                        onClick={() => update(`/api/admin/reports/${encodeURIComponent(report.id)}/status`, "reviewed")}
+                      >
+                        Mark reviewed
+                      </button>
+                      <button
+                        className="button button-outline button-small"
+                        type="button"
+                        onClick={() => update(`/api/admin/reports/${encodeURIComponent(report.id)}/status`, "dismissed")}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : <div className="empty-state">No safety reports are waiting for review.</div>}
+          </div>
+          <div className="dashboard-card dashboard-card-spaced">
             <h2>Community accounts</h2>
             <p>Contact and account details are only available to allowlisted administrators.</p>
             {overview.accounts.length ? (
@@ -171,7 +216,11 @@ export default function AdminPage() {
                     <div className="admin-account-heading">
                       <div>
                         <h3>{account.name}</h3>
-                        <span className="status-pill">{account.status}</span>
+                        <span className="status-pill">
+                          {account.status === "active" && ["Hospital", "Organization"].includes(account.user_type)
+                            ? "Approved"
+                            : account.status}
+                        </span>
                       </div>
                       <span className="admin-account-type">{account.user_type}</span>
                     </div>

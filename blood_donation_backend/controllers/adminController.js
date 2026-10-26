@@ -3,7 +3,13 @@ import { getPool } from "../config/db.js";
 export const getAdminOverview = async (_req, res) => {
   try {
     const pool = getPool();
-    const [pendingUsers, openRequests, accounts, totals] = await Promise.all([
+    await pool.query(
+      `UPDATE blood_requests
+       SET status = 'expired', updated_at = NOW()
+       WHERE status = 'open'
+         AND expires_at <= (NOW() AT TIME ZONE 'Asia/Kolkata')`,
+    );
+    const [pendingUsers, openRequests, safetyReports, accounts, totals] = await Promise.all([
       pool.query(
         `SELECT id, name, email, user_type, city, state, created_at
          FROM users
@@ -16,6 +22,17 @@ export const getAdminOverview = async (_req, res) => {
          FROM blood_requests
          WHERE status = 'open'
          ORDER BY created_at DESC
+         LIMIT 50`,
+      ),
+      pool.query(
+        `SELECT reports.id, reports.request_id, reports.details, reports.status,
+                reports.created_at, reporter.name AS reporter_name,
+                requests.patient_name, requests.blood_group, requests.location
+         FROM safety_reports AS reports
+         JOIN users AS reporter ON reporter.id = reports.reporter_id
+         JOIN blood_requests AS requests ON requests.id = reports.request_id
+         WHERE reports.status = 'open'
+         ORDER BY reports.created_at ASC
          LIMIT 50`,
       ),
       pool.query(
@@ -37,19 +54,43 @@ export const getAdminOverview = async (_req, res) => {
            (SELECT COUNT(*) FROM users WHERE login_count > 0) AS logged_in_accounts,
            (SELECT COALESCE(SUM(login_count), 0) FROM users) AS successful_logins,
            (SELECT COUNT(*) FROM users WHERE last_login_at >= NOW() - INTERVAL '30 days') AS recent_logins,
-           (SELECT COUNT(*) FROM users WHERE user_type = 'Donor' AND available = true AND status = 'active') AS available_donors,
+           (SELECT COUNT(*) FROM users WHERE user_type = 'Donor' AND available = true AND status = 'active' AND location_shared = true AND availability_confirmed_at >= NOW() - INTERVAL '30 days') AS available_donors,
            (SELECT COUNT(*) FROM blood_requests WHERE status = 'open') AS open_requests`,
       ),
     ]);
     return res.status(200).json({
       pendingUsers: pendingUsers.rows,
       openRequests: openRequests.rows,
+      safetyReports: safetyReports.rows,
       accounts: accounts.rows,
       totals: totals.rows[0],
     });
   } catch (error) {
     console.error("Admin Overview Error:", error.message);
     return res.status(500).json({ message: "Unable to load the admin dashboard." });
+  }
+};
+
+export const updateSafetyReportStatus = async (req, res) => {
+  const { status } = req.body ?? {};
+  if (!["reviewed", "dismissed"].includes(status)) {
+    return res.status(400).json({ message: "Choose reviewed or dismissed for this report." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `UPDATE safety_reports
+       SET status = $1
+       WHERE id = $2
+       RETURNING id, status`,
+      [status, req.params.reportId],
+    );
+    if (!rows[0]) {
+      return res.status(404).json({ message: "Safety report not found." });
+    }
+    return res.status(200).json({ report: rows[0] });
+  } catch (error) {
+    console.error("Update Safety Report Error:", error.message);
+    return res.status(500).json({ message: "Unable to update the safety report right now." });
   }
 };
 
@@ -66,6 +107,7 @@ export const updateAccountStatus = async (req, res) => {
            location_shared = CASE WHEN $1 = 'active' THEN location_shared ELSE false END,
            latitude = CASE WHEN $1 = 'active' THEN latitude ELSE NULL END,
            longitude = CASE WHEN $1 = 'active' THEN longitude ELSE NULL END,
+           availability_confirmed_at = CASE WHEN $1 = 'active' THEN availability_confirmed_at ELSE NULL END,
            updated_at = NOW()
        WHERE id = $2
        RETURNING id, status`,
@@ -91,6 +133,7 @@ export const updateRequestStatus = async (req, res) => {
       `WITH updated AS (
          UPDATE blood_requests SET status = $1, updated_at = NOW()
          WHERE id = $2
+           AND ($1 <> 'open' OR expires_at > (NOW() AT TIME ZONE 'Asia/Kolkata'))
          RETURNING id, status, requested_by
        ), notification_added AS (
          INSERT INTO notifications (user_id, request_id, title, message)
@@ -98,6 +141,12 @@ export const updateRequestStatus = async (req, res) => {
            'An administrator marked your request as ' || status || '.'
          FROM updated
          WHERE requested_by IS NOT NULL
+         UNION ALL
+         SELECT responses.donor_id, updated.id, 'Blood request updated',
+           'An administrator marked this request as ' || updated.status || '.'
+         FROM updated
+         JOIN blood_request_responses AS responses ON responses.request_id = updated.id
+         WHERE responses.status IN ('interested', 'accepted')
          RETURNING id
        )
        SELECT id, status FROM updated`,

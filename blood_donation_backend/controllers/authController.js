@@ -28,6 +28,7 @@ const toUser = (row) => ({
   longitude: row.longitude,
   status: row.status,
   available: row.available,
+  availabilityConfirmedAt: row.availability_confirmed_at,
   locationShared: row.location_shared,
   state: row.state,
   postalCode: row.postal_code,
