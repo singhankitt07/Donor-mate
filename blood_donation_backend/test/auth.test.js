@@ -29,6 +29,17 @@ test("account and donor endpoints require a session", async () => {
     ["/api/home/availability", "PATCH"],
     ["/api/admin/overview", "GET"],
     ["/api/admin/reports/report-1/status", "PATCH"],
+    ["/api/admin/chat-reports/report-1", "PATCH"],
+    ["/api/chat/users?q=local", "GET"],
+    ["/api/chat/users/user-1/report", "POST"],
+    ["/api/chat/blocks", "GET"],
+    ["/api/chat/blocks", "POST"],
+    ["/api/chat/blocks/user-1", "DELETE"],
+    ["/api/chat/conversations", "GET"],
+    ["/api/chat/conversations", "POST"],
+    ["/api/chat/conversations/community/messages", "GET"],
+    ["/api/chat/conversations/community/messages", "POST"],
+    ["/api/chat/messages/message-1/report", "POST"],
   ];
   for (const [path, method] of endpoints) {
     const response = await fetch(`${baseUrl}${path}`, {

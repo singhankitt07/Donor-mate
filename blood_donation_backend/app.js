@@ -4,6 +4,7 @@ import compression from "compression";
 import { getPool } from "./config/db.js";
 import adminRoutes from "./routes/adminRoutes.js";
 import authRoutes from "./routes/authRoutes.js";
+import chatRoutes from "./routes/chatRoutes.js";
 import userRoutes from "./routes/userRoutes.js";
 
 const app = express();
@@ -29,6 +30,7 @@ app.use(
 
 // Routes
 app.use("/api/auth", authRoutes);
+app.use("/api/chat", chatRoutes);
 app.use("/api/home", userRoutes);
 app.use("/api/admin", adminRoutes);
 

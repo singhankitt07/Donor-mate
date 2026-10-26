@@ -2,6 +2,7 @@ import express from "express";
 import {
   getAdminOverview,
   updateAccountStatus,
+  updateChatReport,
   updateRequestStatus,
   updateSafetyReportStatus,
 } from "../controllers/adminController.js";
@@ -14,5 +15,6 @@ router.get("/overview", getAdminOverview);
 router.patch("/users/:userId/status", updateAccountStatus);
 router.patch("/requests/:requestId/status", updateRequestStatus);
 router.patch("/reports/:reportId/status", updateSafetyReportStatus);
+router.patch("/chat-reports/:reportId", updateChatReport);
 
 export default router;

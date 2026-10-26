@@ -44,6 +44,7 @@ export default function SiteHeader() {
           {links.map((link) => (
             <Link key={link.href} href={link.href}>{link.label}</Link>
           ))}
+          {user && <Link href="/chat">Community chat</Link>}
           {!user?.isAdmin && <Link href="/admin">Admin login</Link>}
         </nav>
         <details className="mobile-nav">
@@ -52,6 +53,7 @@ export default function SiteHeader() {
             {links.map((link) => (
               <Link key={link.href} href={link.href}>{link.label}</Link>
             ))}
+            {user && <Link href="/chat">Community chat</Link>}
             <Link href="/admin">{user?.isAdmin ? "Admin dashboard" : "Admin login"}</Link>
           </nav>
         </details>

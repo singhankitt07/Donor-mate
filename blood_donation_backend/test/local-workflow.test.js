@@ -241,6 +241,136 @@ if (!enabled) {
     assert.ok(impact.data.impact.fulfilled_requests > 0);
     const donorNotifications = await call("/api/home/notifications", { cookie: donorCookie });
     assert.ok(donorNotifications.data.notifications.some((item) => item.title === "Blood request closed"));
+
+    const conversationList = await call("/api/chat/conversations", { cookie: requesterCookie });
+    assert.equal(conversationList.response.status, 200, JSON.stringify(conversationList.data));
+    assert.ok(conversationList.data.conversations.some((item) => item.id === "community"));
+    const memberSearch = await call("/api/chat/users?q=Local%20Donor", { cookie: requesterCookie });
+    assert.equal(memberSearch.response.status, 200, JSON.stringify(memberSearch.data));
+    assert.equal(memberSearch.data.users[0].id, donorId);
+    assert.equal("email" in memberSearch.data.users[0], false);
+
+    const direct = await call("/api/chat/conversations", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { userId: donorId },
+    });
+    assert.equal(direct.response.status, 200, JSON.stringify(direct.data));
+    const directMessage = await call(`/api/chat/conversations/${direct.data.conversationId}/messages`, {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { body: "Hello from the private chat test." },
+    });
+    assert.equal(directMessage.response.status, 201, JSON.stringify(directMessage.data));
+    const donorUnread = await call("/api/chat/conversations", { cookie: donorCookie });
+    assert.ok(
+      donorUnread.data.conversations.find((item) => item.id === direct.data.conversationId).unreadCount > 0,
+      "incoming messages should increase the unread count",
+    );
+    const donorDirectMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: donorCookie },
+    );
+    assert.equal(donorDirectMessages.data.messages[0].body, "Hello from the private chat test.");
+    const donorRead = await call("/api/chat/conversations", { cookie: donorCookie });
+    const readMarker = await getPool().query(
+      "SELECT last_read_at FROM chat_conversation_reads WHERE conversation_id = $1 AND user_id = $2",
+      [direct.data.conversationId, donorId],
+    );
+    const unreadDirect = donorRead.data.conversations.find(
+      (item) => item.id === direct.data.conversationId,
+    );
+    assert.equal(
+      unreadDirect.unreadCount,
+      0,
+      JSON.stringify({ unread: unreadDirect, readAt: readMarker.rows[0]?.last_read_at }),
+    );
+
+    const blocked = await call("/api/chat/blocks", {
+      method: "POST",
+      cookie: donorCookie,
+      body: { userId: requesterId },
+    });
+    assert.equal(blocked.response.status, 200, JSON.stringify(blocked.data));
+    const blockedConversation = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    assert.equal(blockedConversation.response.status, 404);
+    const blockedSend = await call(`/api/chat/conversations/${direct.data.conversationId}/messages`, {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { body: "This message must not get through." },
+    });
+    assert.equal(blockedSend.response.status, 404);
+    const unblocked = await call(`/api/chat/blocks/${requesterId}`, {
+      method: "DELETE",
+      cookie: donorCookie,
+    });
+    assert.equal(unblocked.response.status, 200, JSON.stringify(unblocked.data));
+
+    const communityMessage = await call("/api/chat/conversations/community/messages", {
+      method: "POST",
+      cookie: donorCookie,
+      body: { body: "A community message for moderator review." },
+    });
+    assert.equal(communityMessage.response.status, 201, JSON.stringify(communityMessage.data));
+    const messageReport = await call(
+      `/api/chat/messages/${communityMessage.data.message.id}/report`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { details: "Please review this chat message for the test." },
+      },
+    );
+    assert.equal(messageReport.response.status, 201, JSON.stringify(messageReport.data));
+    const duplicateMessageReport = await call(
+      `/api/chat/messages/${communityMessage.data.message.id}/report`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { details: "A duplicate report should not be accepted." },
+      },
+    );
+    assert.equal(duplicateMessageReport.response.status, 409);
+    const userReport = await call(`/api/chat/users/${donorId}/report`, {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { details: "Please review this member report for the test." },
+    });
+    assert.equal(userReport.response.status, 201, JSON.stringify(userReport.data));
+
+    const chatReports = await call("/api/admin/overview", { cookie: adminCookie });
+    const reportedMessage = chatReports.data.chatReports.find(
+      (item) => item.message_id === communityMessage.data.message.id,
+    );
+    const reportedUser = chatReports.data.chatReports.find((item) => item.reported_user_id === donorId);
+    assert.ok(reportedMessage, "administrator should see the message report");
+    assert.ok(reportedUser, "administrator should see the member report");
+    const hidden = await call(`/api/admin/chat-reports/${reportedMessage.id}`, {
+      method: "PATCH",
+      cookie: adminCookie,
+      body: { status: "reviewed", action: "hide_message" },
+    });
+    assert.equal(hidden.response.status, 200, JSON.stringify(hidden.data));
+    const suspended = await call(`/api/admin/chat-reports/${reportedUser.id}`, {
+      method: "PATCH",
+      cookie: adminCookie,
+      body: { status: "reviewed", action: "suspend_user" },
+    });
+    assert.equal(suspended.response.status, 200, JSON.stringify(suspended.data));
+    const communityAfterModeration = await call(
+      "/api/chat/conversations/community/messages",
+      { cookie: requesterCookie },
+    );
+    assert.ok(!communityAfterModeration.data.messages.some(
+      (item) => item.id === communityMessage.data.message.id,
+    ));
+    const suspendedDonor = await getPool().query(
+      "SELECT status FROM users WHERE id = $1",
+      [donorId],
+    );
+    assert.equal(suspendedDonor.rows[0].status, "suspended");
     assert.equal(typeof requesterId, "string");
   });
 }

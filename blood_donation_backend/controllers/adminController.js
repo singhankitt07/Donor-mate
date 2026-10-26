@@ -9,7 +9,7 @@ export const getAdminOverview = async (_req, res) => {
        WHERE status = 'open'
          AND expires_at <= (NOW() AT TIME ZONE 'Asia/Kolkata')`,
     );
-    const [pendingUsers, openRequests, safetyReports, accounts, totals] = await Promise.all([
+    const [pendingUsers, openRequests, safetyReports, chatReports, accounts, totals] = await Promise.all([
       pool.query(
         `SELECT id, name, email, user_type, city, state, created_at
          FROM users
@@ -33,6 +33,22 @@ export const getAdminOverview = async (_req, res) => {
          JOIN blood_requests AS requests ON requests.id = reports.request_id
          WHERE reports.status = 'open'
          ORDER BY reports.created_at ASC
+         LIMIT 50`,
+      ),
+      pool.query(
+        `SELECT report.id, report.message_id, report.reported_user_id,
+                report.details, report.status, report.created_at,
+                reporter.name AS reporter_name,
+                reported_user.name AS reported_user_name,
+                message.body AS message_body,
+                sender.name AS message_sender_name
+         FROM chat_reports AS report
+         JOIN users AS reporter ON reporter.id = report.reporter_id
+         LEFT JOIN users AS reported_user ON reported_user.id = report.reported_user_id
+         LEFT JOIN chat_messages AS message ON message.id = report.message_id
+         LEFT JOIN users AS sender ON sender.id = message.sender_id
+         WHERE report.status = 'open'
+         ORDER BY report.created_at ASC
          LIMIT 50`,
       ),
       pool.query(
@@ -62,12 +78,81 @@ export const getAdminOverview = async (_req, res) => {
       pendingUsers: pendingUsers.rows,
       openRequests: openRequests.rows,
       safetyReports: safetyReports.rows,
+      chatReports: chatReports.rows,
       accounts: accounts.rows,
       totals: totals.rows[0],
     });
   } catch (error) {
     console.error("Admin Overview Error:", error.message);
     return res.status(500).json({ message: "Unable to load the admin dashboard." });
+  }
+};
+
+export const updateChatReport = async (req, res) => {
+  const { status, action = null } = req.body ?? {};
+  if (!["reviewed", "dismissed"].includes(status)) {
+    return res.status(400).json({ message: "Choose reviewed or dismissed for this report." });
+  }
+  if (![null, "hide_message", "suspend_user"].includes(action)) {
+    return res.status(400).json({ message: "Choose a valid moderation action." });
+  }
+  if (action && status !== "reviewed") {
+    return res.status(400).json({ message: "Moderation actions require marking the report reviewed." });
+  }
+
+  let client;
+  try {
+    client = await getPool().connect();
+    await client.query("BEGIN");
+    const { rows } = await client.query(
+      `SELECT message_id, reported_user_id
+       FROM chat_reports
+       WHERE id = $1 AND status = 'open'
+       FOR UPDATE`,
+      [req.params.reportId],
+    );
+    const report = rows[0];
+    if (!report) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ message: "Open chat report not found." });
+    }
+
+    if (action === "hide_message") {
+      if (!report.message_id) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: "This report is not about a message." });
+      }
+      await client.query(
+        "UPDATE chat_messages SET status = 'hidden' WHERE id = $1",
+        [report.message_id],
+      );
+    } else if (action === "suspend_user") {
+      if (!report.reported_user_id || report.reported_user_id === req.user.id) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: "This report cannot be used to suspend that account." });
+      }
+      await client.query(
+        `UPDATE users
+         SET status = 'suspended', available = false, location_shared = false,
+             latitude = NULL, longitude = NULL, availability_confirmed_at = NULL,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [report.reported_user_id],
+      );
+    }
+
+    await client.query(
+      "UPDATE chat_reports SET status = $1 WHERE id = $2",
+      [status, req.params.reportId],
+    );
+    await client.query("COMMIT");
+    return res.status(200).json({ report: { id: req.params.reportId, status, action } });
+  } catch (error) {
+    if (client) await client.query("ROLLBACK");
+    console.error("Update chat report failed:", error.message);
+    return res.status(500).json({ message: "Unable to update the chat report right now." });
+  } finally {
+    client?.release();
   }
 };
 

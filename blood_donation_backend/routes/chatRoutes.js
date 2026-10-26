@@ -1,0 +1,30 @@
+import express from "express";
+import {
+  blockChatUser,
+  createDirectConversation,
+  getChatMessages,
+  listBlockedChatUsers,
+  listChatConversations,
+  reportChatMessage,
+  reportChatUser,
+  searchChatUsers,
+  sendChatMessage,
+  unblockChatUser,
+} from "../controllers/chatController.js";
+import { requireAuth } from "../middleware/authenticate.js";
+
+const router = express.Router();
+
+router.use(requireAuth);
+router.get("/users", searchChatUsers);
+router.post("/users/:userId/report", reportChatUser);
+router.get("/blocks", listBlockedChatUsers);
+router.post("/blocks", blockChatUser);
+router.delete("/blocks/:userId", unblockChatUser);
+router.get("/conversations", listChatConversations);
+router.post("/conversations", createDirectConversation);
+router.get("/conversations/:conversationId/messages", getChatMessages);
+router.post("/conversations/:conversationId/messages", sendChatMessage);
+router.post("/messages/:messageId/report", reportChatMessage);
+
+export default router;

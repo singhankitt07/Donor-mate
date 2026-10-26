@@ -38,6 +38,18 @@ type SafetyReport = {
   location: string;
 };
 
+type ChatReport = {
+  id: string;
+  message_id: string | null;
+  reported_user_id: string | null;
+  details: string;
+  created_at: string;
+  reporter_name: string;
+  reported_user_name: string | null;
+  message_body: string | null;
+  message_sender_name: string | null;
+};
+
 type Account = {
   id: string;
   name: string;
@@ -57,6 +69,7 @@ type AdminOverview = {
   pendingUsers: PendingUser[];
   openRequests: OpenRequest[];
   safetyReports: SafetyReport[];
+  chatReports: ChatReport[];
   accounts: Account[];
   totals: {
     accounts: string;
@@ -100,12 +113,16 @@ export default function AdminPage() {
     void load();
   }, []);
 
-  async function update(path: string, status: string) {
+  async function update(
+    path: string,
+    status: string,
+    action?: "hide_message" | "suspend_user",
+  ) {
     setError("");
     try {
       await apiRequest(path, {
         method: "PATCH",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({ status, action }),
       });
       await load();
     } catch (reason) {
@@ -205,6 +222,61 @@ export default function AdminPage() {
                 ))}
               </div>
             ) : <div className="empty-state">No safety reports are waiting for review.</div>}
+          </div>
+          <div className="dashboard-card dashboard-card-spaced">
+            <h2>Chat reports</h2>
+            {overview.chatReports.length ? (
+              <div className="dashboard-list">
+                {overview.chatReports.map((report) => (
+                  <article className="dashboard-row chat-report-row" key={report.id}>
+                    <span>
+                      <b>
+                        {report.message_id
+                          ? `Message from ${report.message_sender_name ?? "a member"}`
+                          : `Member report: ${report.reported_user_name ?? "account unavailable"}`}
+                      </b><br />
+                      {report.message_body && <span className="chat-report-quote">“{report.message_body}”<br /></span>}
+                      Reported by {report.reporter_name} · {new Date(report.created_at).toLocaleString()}<br />
+                      {report.details}
+                    </span>
+                    <div className="admin-actions">
+                      {report.message_id && (
+                        <button
+                          className="button button-primary button-small"
+                          type="button"
+                          onClick={() => update(`/api/admin/chat-reports/${encodeURIComponent(report.id)}`, "reviewed", "hide_message")}
+                        >
+                          Hide message
+                        </button>
+                      )}
+                      {report.reported_user_id && (
+                        <button
+                          className="button button-primary button-small"
+                          type="button"
+                          onClick={() => update(`/api/admin/chat-reports/${encodeURIComponent(report.id)}`, "reviewed", "suspend_user")}
+                        >
+                          Suspend account
+                        </button>
+                      )}
+                      <button
+                        className="button button-outline button-small"
+                        type="button"
+                        onClick={() => update(`/api/admin/chat-reports/${encodeURIComponent(report.id)}`, "reviewed")}
+                      >
+                        Mark reviewed
+                      </button>
+                      <button
+                        className="button button-outline button-small"
+                        type="button"
+                        onClick={() => update(`/api/admin/chat-reports/${encodeURIComponent(report.id)}`, "dismissed")}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : <div className="empty-state">No chat reports are waiting for review.</div>}
           </div>
           <div className="dashboard-card dashboard-card-spaced">
             <h2>Community accounts</h2>

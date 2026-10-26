@@ -146,6 +146,81 @@ export const connectDB = async () => {
           UNIQUE (request_id, reporter_id)
         );
 
+        CREATE TABLE IF NOT EXISTS chat_conversations (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          kind TEXT NOT NULL CHECK (kind IN ('community', 'direct')),
+          name TEXT,
+          created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          participant_one_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          participant_two_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          CHECK (
+            (kind = 'community' AND participant_one_id IS NULL AND participant_two_id IS NULL)
+            OR (kind = 'direct' AND participant_one_id IS NOT NULL
+                AND participant_two_id IS NOT NULL AND participant_one_id <> participant_two_id)
+          )
+        );
+        INSERT INTO chat_conversations (id, kind, name)
+        VALUES ('community', 'community', 'Community')
+        ON CONFLICT (id) DO NOTHING;
+
+        CREATE TABLE IF NOT EXISTS chat_messages (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 2000),
+          status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_conversation_reads (
+          conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          last_read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (conversation_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_blocks (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          blocked_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (user_id, blocked_user_id),
+          CHECK (user_id <> blocked_user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_reports (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          message_id TEXT REFERENCES chat_messages(id) ON DELETE CASCADE,
+          reported_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          details TEXT NOT NULL CHECK (length(details) BETWEEN 10 AND 1000),
+          status TEXT NOT NULL DEFAULT 'open'
+            CHECK (status IN ('open', 'reviewed', 'dismissed')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          CHECK ((message_id IS NULL) <> (reported_user_id IS NULL))
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS chat_conversations_direct_pair_idx
+          ON chat_conversations (participant_one_id, participant_two_id)
+          WHERE kind = 'direct';
+        CREATE INDEX IF NOT EXISTS chat_messages_conversation_created_idx
+          ON chat_messages (conversation_id, created_at DESC, id DESC)
+          WHERE status = 'visible';
+        CREATE INDEX IF NOT EXISTS chat_conversations_participant_one_idx
+          ON chat_conversations (participant_one_id, created_at DESC)
+          WHERE kind = 'direct';
+        CREATE INDEX IF NOT EXISTS chat_conversations_participant_two_idx
+          ON chat_conversations (participant_two_id, created_at DESC)
+          WHERE kind = 'direct';
+        CREATE INDEX IF NOT EXISTS chat_reports_status_created_idx
+          ON chat_reports (status, created_at ASC);
+        CREATE UNIQUE INDEX IF NOT EXISTS chat_reports_message_reporter_idx
+          ON chat_reports (message_id, reporter_id)
+          WHERE message_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS chat_reports_user_reporter_idx
+          ON chat_reports (reported_user_id, reporter_id)
+          WHERE reported_user_id IS NOT NULL;
+
         CREATE INDEX IF NOT EXISTS users_donor_search_idx
           ON users (state, blood_group)
           WHERE user_type = 'Donor' AND available = true AND location_shared = true AND status = 'active';
