@@ -46,7 +46,7 @@ The public home page shows aggregate counts of approved donors, fulfilled reques
 
 ## Community chat
 
-Signed-in members can join the shared Community room or start private one-to-one conversations from the member-name search. Messages refresh every five seconds; this version does not require an external realtime provider. Members can report messages or accounts, block and unblock members, and administrators can review reports, hide messages, or suspend accounts. Search results do not expose email addresses or phone numbers. Avoid sharing contact details, addresses, or private medical information in chat.
+Signed-in members can join the shared Community room or start private one-to-one conversations from the member-name search. Authenticated server-sent events backed by PostgreSQL notifications deliver new messages and reactions live, with a low-frequency refresh as a fallback. Sending is optimistic, the composer supports emoji and Enter-to-send, and members can add quick reactions. Members can report messages or accounts, block and unblock members, and administrators can review reports, hide messages, or suspend accounts. Search results do not expose email addresses or phone numbers. Avoid sharing contact details, addresses, or private medical information in chat.
 
 Email, SMS, and WhatsApp delivery are not configured. There is no connected blood-bank directory or translated interface yet; these require a trusted data source and reviewed translations. Donor Mate does not determine medical eligibility or replace emergency services, hospitals, or blood banks.
 
@@ -65,4 +65,4 @@ Deploy the website and API as separate Vercel projects from this repository:
 - Website project root: `website/`. Set `API_BASE_URL` to the deployed API origin. The website proxies API calls so session cookies remain first-party.
 - API project root: `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS` (the exact website origin), and `ADMIN_EMAILS` in the Vercel project environment. Keep secrets server-side.
 
-The API health check is `/api/health`. After deployment, verify account registration, sign-in, donor availability confirmation, request creation and expiry, donor responses and acceptance, report moderation, chat conversations and polling, and CORS using the website origin. Configure the website and API deployments together when adding database schema changes; the API applies additive migrations on startup.
+The API health check is `/api/health`. After deployment, verify account registration, sign-in, donor availability confirmation, request creation and expiry, donor responses and acceptance, report moderation, chat conversations and live updates, and CORS using the website origin. Configure the website and API deployments together when adding database schema changes; the API applies additive migrations on startup.

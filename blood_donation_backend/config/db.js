@@ -173,6 +173,14 @@ export const connectDB = async () => {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
+        CREATE TABLE IF NOT EXISTS chat_message_reactions (
+          message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          emoji TEXT NOT NULL CHECK (emoji IN ('❤️', '👍', '🙏', '🎉', '😊')),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (message_id, user_id, emoji)
+        );
+
         CREATE TABLE IF NOT EXISTS chat_conversation_reads (
           conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

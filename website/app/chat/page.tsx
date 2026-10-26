@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ApiError,
@@ -24,6 +24,15 @@ type ChatMessage = {
   created_at: string;
   sender_id: string;
   sender_name: string;
+  reactions: MessageReaction[];
+  delivery?: "sending";
+  localConversationId?: string;
+};
+
+type MessageReaction = {
+  emoji: string;
+  count: number;
+  reactedByMe: boolean;
 };
 
 type ChatMember = {
@@ -38,6 +47,9 @@ type BlockedMember = {
 };
 
 type ReportTarget = { kind: "message"; id: string } | { kind: "user"; id: string };
+
+const messageEmojis = ["😀", "😂", "🥰", "🙏", "❤️", "👍", "🎉", "🩸", "✨", "🤗"];
+const quickReactions = ["❤️", "👍", "🙏", "🎉", "😊"];
 
 export default function ChatPage() {
   const router = useRouter();
@@ -54,8 +66,11 @@ export default function ChatPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
-  const [polling, setPolling] = useState(false);
+  const [live, setLive] = useState(false);
+  const [showConversationList, setShowConversationList] = useState(true);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const messageInputRef = useRef<HTMLTextAreaElement>(null);
+  const activeConversationIdRef = useRef("");
   const activeConversation = conversations.find((conversation) => conversation.id === activeId);
   const otherUserId = activeConversation?.kind === "direct"
     ? activeConversation.otherUserId
@@ -99,33 +114,66 @@ export default function ChatPage() {
   }, [router]);
 
   useEffect(() => {
+    activeConversationIdRef.current = activeId;
     if (!activeId) {
       setMessages([]);
+      setLive(false);
       return;
     }
+    setMessages([]);
+    setLive(false);
     let active = true;
     let requestInProgress = false;
     async function refreshMessages() {
       if (requestInProgress) return;
       requestInProgress = true;
-      setPolling(true);
       try {
         const result = await apiRequest<{ messages: ChatMessage[] }>(
           `/api/chat/conversations/${encodeURIComponent(activeId)}/messages`,
         );
-        if (active) setMessages(result.messages);
+        if (active) {
+          setMessages((current) => {
+            const pending = current.filter((message) =>
+              message.delivery === "sending" && message.localConversationId === activeId,
+            );
+            const receivedIds = new Set(result.messages.map((message) => message.id));
+            return [
+              ...result.messages,
+              ...pending.filter((message) => !receivedIds.has(message.id)),
+            ];
+          });
+        }
       } catch (reason) {
         if (active) setError(reason instanceof Error ? reason.message : "Messages could not be refreshed.");
       } finally {
         requestInProgress = false;
-        if (active) setPolling(false);
       }
     }
+
     void refreshMessages();
-    const interval = window.setInterval(() => { void refreshMessages(); }, 5000);
+    const stream = new EventSource(
+      `/api/chat/events?conversationId=${encodeURIComponent(activeId)}`,
+    );
+    stream.onopen = () => setLive(true);
+    stream.onerror = () => {
+      setLive(false);
+      void refreshMessages();
+    };
+    const handleMessageEvent = () => {
+      void refreshMessages();
+      void loadConversations().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+      });
+    };
+    stream.addEventListener("message", handleMessageEvent);
+    stream.addEventListener("ready", handleMessageEvent);
+    const fallbackInterval = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshMessages();
+    }, 20000);
     return () => {
       active = false;
-      window.clearInterval(interval);
+      stream.close();
+      window.clearInterval(fallbackInterval);
     };
   }, [activeId]);
 
@@ -138,7 +186,7 @@ export default function ChatPage() {
       void loadConversations().catch((reason: unknown) => {
         setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
       });
-    }, 15000);
+    }, 20000);
     return () => window.clearInterval(interval);
   }, []);
 
@@ -173,26 +221,86 @@ export default function ChatPage() {
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!activeId || !messageBody.trim()) return;
+    const body = messageBody.trim();
+    if (!activeId || !body || sending) return;
+    const conversationId = activeId;
+    const temporaryId = `sending-${Date.now()}`;
+    const pendingMessage: ChatMessage = {
+      id: temporaryId,
+      body,
+      created_at: new Date().toISOString(),
+      sender_id: user?._id ?? "",
+      sender_name: user?.name ?? "You",
+      reactions: [],
+      delivery: "sending",
+      localConversationId: conversationId,
+    };
     setError("");
     setSending(true);
+    setMessageBody("");
+    setMessages((current) => [...current, pendingMessage]);
     try {
-      await apiRequest(`/api/chat/conversations/${encodeURIComponent(activeId)}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ body: messageBody }),
+      const result = await apiRequest<{ message: ChatMessage }>(
+        `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
+        {
+          method: "POST",
+          body: JSON.stringify({ body }),
+        },
+      );
+      setMessages((current) => {
+        if (current.some((message) => message.id === result.message.id)) {
+          return current.filter((message) => message.id !== temporaryId);
+        }
+        return current.map((message) =>
+          message.id === temporaryId ? { ...result.message, reactions: [] } : message,
+        );
       });
-      setMessageBody("");
-      const [messageResult] = await Promise.all([
-        apiRequest<{ messages: ChatMessage[] }>(
-          `/api/chat/conversations/${encodeURIComponent(activeId)}/messages`,
-        ),
-        loadConversations(),
-      ]);
-      setMessages(messageResult.messages);
+      void loadConversations().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+      });
     } catch (reason) {
+      setMessages((current) => current.filter((message) => message.id !== temporaryId));
+      setMessageBody((current) => current || body);
       setError(reason instanceof Error ? reason.message : "Your message could not be sent.");
     } finally {
       setSending(false);
+    }
+  }
+
+  function insertEmoji(emoji: string) {
+    setMessageBody((current) => `${current}${emoji}`);
+    messageInputRef.current?.focus();
+  }
+
+  async function toggleReaction(messageId: string, emoji: string) {
+    const conversationId = activeId;
+    if (!conversationId) return;
+    setError("");
+    try {
+      await apiRequest(`/api/chat/messages/${encodeURIComponent(messageId)}/reactions`, {
+        method: "POST",
+        body: JSON.stringify({ emoji }),
+      });
+      const result = await apiRequest<{ messages: ChatMessage[] }>(
+        `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
+      );
+      if (activeConversationIdRef.current === conversationId) {
+        setMessages((current) => [
+          ...result.messages,
+          ...current.filter((message) =>
+            message.delivery === "sending" && message.localConversationId === conversationId,
+          ),
+        ]);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Your reaction could not be saved.");
+    }
+  }
+
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.currentTarget.form?.requestSubmit();
     }
   }
 
@@ -263,11 +371,13 @@ export default function ChatPage() {
         <p>Chat with the community or start a private conversation. Please keep personal and medical details private.</p>
       </div>
       {error && <p className={`form-message ${error.startsWith("Thank you") ? "" : "form-error"}`} role="status">{error}</p>}
-      <div className="chat-layout">
+      <div className={`chat-layout ${showConversationList ? "" : "chat-mobile-chat-open"}`}>
         <aside className="chat-sidebar" aria-label="Conversations and member search">
           <div className="chat-sidebar-heading">
             <h2>Conversations</h2>
-            <span>{polling ? "Updating…" : "Refreshes every 5 sec"}</span>
+            <span className={live ? "chat-live-status" : ""}>
+              <i aria-hidden="true" />{live ? "Live" : "Reconnecting…"}
+            </span>
           </div>
           <div className="chat-conversation-list">
             {conversations.map((conversation) => (
@@ -275,7 +385,11 @@ export default function ChatPage() {
                 className={`chat-conversation ${activeId === conversation.id ? "chat-conversation-active" : ""}`}
                 key={conversation.id}
                 type="button"
-                onClick={() => { setActiveId(conversation.id); setReportTarget(null); }}
+                onClick={() => {
+                  setActiveId(conversation.id);
+                  setReportTarget(null);
+                  setShowConversationList(false);
+                }}
               >
                 <span className="chat-avatar" aria-hidden="true">
                   {conversation.kind === "community" ? "✦" : conversation.name.slice(0, 1).toUpperCase()}
@@ -304,7 +418,14 @@ export default function ChatPage() {
           {searchResults.length > 0 && (
             <div className="chat-search-results" aria-label="Search results">
               {searchResults.map((member) => (
-                <button key={member.id} type="button" onClick={() => void startConversation(member)}>
+                <button
+                  key={member.id}
+                  type="button"
+                  onClick={() => {
+                    void startConversation(member);
+                    setShowConversationList(false);
+                  }}
+                >
                   <span><b>{member.name}</b><small>{member.user_type}</small></span>
                   <span aria-hidden="true">Message</span>
                 </button>
@@ -326,12 +447,23 @@ export default function ChatPage() {
           {activeConversation ? (
             <>
               <header className="chat-panel-header">
+                <button
+                  className="chat-mobile-back"
+                  type="button"
+                  onClick={() => setShowConversationList(true)}
+                  aria-label="Back to conversations"
+                >
+                  ←
+                </button>
                 <span className="chat-avatar" aria-hidden="true">
                   {activeConversation.kind === "community" ? "✦" : activeConversation.name.slice(0, 1).toUpperCase()}
                 </span>
                 <span>
                   <b>{activeConversation.name}</b>
-                  <small>{activeConversation.kind === "community" ? "Shared community room" : "Private conversation"}</small>
+                  <small>
+                    {activeConversation.kind === "community" ? "Shared community room" : "Private conversation"}
+                    {" · "}{live ? "Live" : "Reconnecting…"}
+                  </small>
                 </span>
                 {otherUserId && (
                   <div className="chat-header-actions">
@@ -361,8 +493,27 @@ export default function ChatPage() {
                     <div className="chat-message-meta">
                       <b>{message.sender_id === user._id ? "You" : message.sender_name}</b>
                       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+                      {message.delivery && <small className="chat-message-delivery">Sending…</small>}
                     </div>
                     <p>{message.body}</p>
+                    <div className="chat-reactions" aria-label="React to message">
+                      {quickReactions.map((emoji) => {
+                        const reaction = message.reactions.find((item) => item.emoji === emoji);
+                        return (
+                          <button
+                            key={emoji}
+                            className={reaction?.reactedByMe ? "chat-reaction chat-reaction-active" : "chat-reaction"}
+                            type="button"
+                            aria-label={`${emoji} reaction${reaction ? `, ${reaction.count} total` : ""}`}
+                            aria-pressed={reaction?.reactedByMe ?? false}
+                            disabled={Boolean(message.delivery)}
+                            onClick={() => void toggleReaction(message.id, emoji)}
+                          >
+                            {emoji}{reaction && <span>{reaction.count}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
                     {message.sender_id !== user._id && (
                       <button
                         className="chat-report-link"
@@ -402,11 +553,20 @@ export default function ChatPage() {
                 </form>
               )}
               <form className="chat-compose" onSubmit={sendMessage}>
+                <div className="chat-emoji-picker" aria-label="Add an emoji">
+                  {messageEmojis.map((emoji) => (
+                    <button key={emoji} type="button" aria-label={`Add ${emoji}`} onClick={() => insertEmoji(emoji)}>
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
                 <label className="visually-hidden" htmlFor="chat-message">Write a message</label>
                 <textarea
                   id="chat-message"
+                  ref={messageInputRef}
                   value={messageBody}
                   onChange={(event) => setMessageBody(event.target.value)}
+                  onKeyDown={handleComposerKeyDown}
                   maxLength={2000}
                   rows={2}
                   placeholder="Write a message…"
@@ -415,7 +575,7 @@ export default function ChatPage() {
                 <button className="button button-primary" type="submit" disabled={sending || !messageBody.trim()}>
                   {sending ? "Sending…" : "Send"}
                 </button>
-                <small>Do not share passwords, phone numbers, addresses, or private medical information. Messages are visible to chat members and moderators.</small>
+                <small>Enter to send · Shift + Enter for a new line. Keep personal and medical details private.</small>
               </form>
             </>
           ) : (

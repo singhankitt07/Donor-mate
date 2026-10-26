@@ -1,6 +1,8 @@
 import { getPool } from "../config/db.js";
+import { subscribeToChatEvents } from "../services/chatEvents.js";
 
 const messageLimit = 100;
+const allowedReactions = new Set(["❤️", "👍", "🙏", "🎉", "😊"]);
 
 const hasBlockedPair = async (pool, firstId, secondId) => {
   const { rows } = await pool.query(
@@ -187,7 +189,21 @@ export const getChatMessages = async (req, res) => {
 
     const { rows } = await pool.query(
       `SELECT message.id, message.body, message.created_at, message.sender_id,
-              sender.name AS sender_name
+              sender.name AS sender_name,
+              COALESCE((
+                SELECT json_agg(json_build_object(
+                  'emoji', reaction_totals.emoji,
+                  'count', reaction_totals.reaction_count,
+                  'reactedByMe', reaction_totals.reacted_by_me
+                ))
+                FROM (
+                  SELECT emoji, COUNT(*)::int AS reaction_count,
+                         bool_or(user_id = $2) AS reacted_by_me
+                  FROM chat_message_reactions
+                  WHERE message_id = message.id
+                  GROUP BY emoji
+                ) AS reaction_totals
+              ), '[]'::json) AS reactions
        FROM chat_messages AS message
        JOIN users AS sender ON sender.id = message.sender_id
        WHERE message.conversation_id = $1
@@ -234,9 +250,16 @@ export const sendChatMessage = async (req, res) => {
       return res.status(404).json({ message: "Conversation not found." });
     }
     const { rows } = await pool.query(
-      `INSERT INTO chat_messages (conversation_id, sender_id, body)
-       VALUES ($1, $2, $3)
-       RETURNING id, body, created_at, sender_id`,
+      `WITH sent AS (
+         INSERT INTO chat_messages (conversation_id, sender_id, body)
+         VALUES ($1, $2, $3)
+         RETURNING id, conversation_id, body, created_at, sender_id
+       )
+       SELECT sent.id, sent.body, sent.created_at, sent.sender_id,
+              sender.name AS sender_name,
+              pg_notify('chat_messages', sent.conversation_id) AS notified
+       FROM sent
+       JOIN users AS sender ON sender.id = sent.sender_id`,
       [conversation.id, req.user.id, body],
     );
     return res.status(201).json({
@@ -245,6 +268,107 @@ export const sendChatMessage = async (req, res) => {
   } catch (error) {
     console.error("Send chat message failed:", error.message);
     return res.status(500).json({ message: "Unable to send your message right now." });
+  }
+};
+
+export const toggleChatReaction = async (req, res) => {
+  const emoji = typeof req.body?.emoji === "string" ? req.body.emoji : "";
+  if (!allowedReactions.has(emoji)) {
+    return res.status(400).json({ message: "Choose one of the available reactions." });
+  }
+
+  try {
+    const pool = getPool();
+    const { rows: messageRows } = await pool.query(
+      `SELECT message.id, message.conversation_id, message.sender_id
+       FROM chat_messages AS message
+       JOIN chat_conversations AS conversation ON conversation.id = message.conversation_id
+       WHERE message.id = $1
+         AND message.status = 'visible'
+         AND (
+           conversation.kind = 'community'
+           OR conversation.participant_one_id = $2
+           OR conversation.participant_two_id = $2
+         )
+         AND (message.sender_id = $2 OR NOT EXISTS (
+           SELECT 1 FROM chat_blocks
+           WHERE user_id = $2 AND blocked_user_id = message.sender_id
+         ))`,
+      [req.params.messageId, req.user.id],
+    );
+    const message = messageRows[0];
+    if (!message) return res.status(404).json({ message: "That message is not available." });
+
+    const conversation = await findConversationForUser(pool, message.conversation_id, req.user.id);
+    if (!conversation) return res.status(404).json({ message: "That message is not available." });
+
+    const { rows: removed } = await pool.query(
+      `DELETE FROM chat_message_reactions
+       WHERE message_id = $1 AND user_id = $2 AND emoji = $3
+       RETURNING message_id`,
+      [message.id, req.user.id, emoji],
+    );
+    const changed = removed.length
+      ? true
+      : (await pool.query(
+        `INSERT INTO chat_message_reactions (message_id, user_id, emoji)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (message_id, user_id, emoji) DO NOTHING
+         RETURNING message_id`,
+        [message.id, req.user.id, emoji],
+      )).rowCount > 0;
+
+    if (changed) await pool.query("SELECT pg_notify('chat_messages', $1)", [conversation.id]);
+    return res.status(200).json({ message: "Reaction updated." });
+  } catch (error) {
+    console.error("Update chat reaction failed:", error.message);
+    return res.status(500).json({ message: "Unable to update that reaction right now." });
+  }
+};
+
+export const streamChatEvents = async (req, res) => {
+  const conversationId = typeof req.query.conversationId === "string"
+    ? req.query.conversationId
+    : "";
+  if (!conversationId) {
+    return res.status(400).json({ message: "Choose a conversation to receive live updates." });
+  }
+
+  try {
+    const conversation = await findConversationForUser(getPool(), conversationId, req.user.id);
+    if (!conversation) {
+      return res.status(404).json({ message: "Conversation not found." });
+    }
+
+    res.status(200).set({
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders();
+
+    const sendUpdate = (changedConversationId) => {
+      if (changedConversationId === conversation.id && !res.writableEnded) {
+        res.write("event: message\ndata: {}\n\n");
+      }
+    };
+    const unsubscribe = subscribeToChatEvents(sendUpdate);
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(": keep-alive\n\n");
+    }, 25000);
+    res.write("event: ready\ndata: {}\n\n");
+
+    res.on("close", () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  } catch (error) {
+    console.error("Start chat event stream failed:", error.message);
+    if (!res.headersSent) {
+      return res.status(500).json({ message: "Unable to start live chat updates." });
+    }
+    res.end();
   }
 };
 

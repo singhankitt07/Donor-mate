@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import app from "../app.js";
 import { connectDB, getPool } from "../config/db.js";
+import { startChatEventListener, stopChatEventListener } from "../services/chatEvents.js";
 
 const enabled = process.env.RUN_DB_WORKFLOW_TESTS === "true";
 
@@ -88,6 +89,7 @@ if (!enabled) {
     assert.equal(new URL(process.env.DATABASE_URL).hostname, "127.0.0.1",
       "database workflow tests must only run against local PostgreSQL");
     await connectDB();
+    await startChatEventListener();
     await getPool().query("DELETE FROM users WHERE email = $1", [adminEmail]);
     await new Promise((resolve) => {
       server = app.listen(0, () => {
@@ -99,6 +101,7 @@ if (!enabled) {
 
   after(async () => {
     if (server) await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await stopChatEventListener();
     if (requestIds.length) {
       await getPool().query("DELETE FROM blood_requests WHERE id = ANY($1::text[])", [requestIds]);
     }
@@ -256,12 +259,65 @@ if (!enabled) {
       body: { userId: donorId },
     });
     assert.equal(direct.response.status, 200, JSON.stringify(direct.data));
+
+    const liveResponse = await fetch(
+      `${baseUrl}/api/chat/events?conversationId=${encodeURIComponent(direct.data.conversationId)}`,
+      { headers: { cookie: donorCookie } },
+    );
+    assert.equal(liveResponse.status, 200);
+    assert.match(liveResponse.headers.get("content-type") ?? "", /text\/event-stream/);
+    const liveReader = liveResponse.body.getReader();
+    const eventDecoder = new TextDecoder();
+    let eventBuffer = "";
+    const readLiveEvent = async () => {
+      while (!eventBuffer.includes("\n\n")) {
+        const { done, value } = await liveReader.read();
+        assert.equal(done, false, "live stream should remain open");
+        eventBuffer += eventDecoder.decode(value, { stream: true });
+      }
+      const delimiter = eventBuffer.indexOf("\n\n");
+      const event = eventBuffer.slice(0, delimiter);
+      eventBuffer = eventBuffer.slice(delimiter + 2);
+      return event;
+    };
+    assert.match(await readLiveEvent(), /event: ready/);
+
     const directMessage = await call(`/api/chat/conversations/${direct.data.conversationId}/messages`, {
       method: "POST",
       cookie: requesterCookie,
       body: { body: "Hello from the private chat test." },
     });
     assert.equal(directMessage.response.status, 201, JSON.stringify(directMessage.data));
+    assert.match(await readLiveEvent(), /event: message/);
+    await liveReader.cancel();
+    assert.equal(directMessage.data.message.sender_name, "Local Patient");
+    const firstReaction = await call(
+      `/api/chat/messages/${directMessage.data.message.id}/reactions`,
+      { method: "POST", cookie: donorCookie, body: { emoji: "🙏" } },
+    );
+    assert.equal(firstReaction.response.status, 200, JSON.stringify(firstReaction.data));
+    const reactedMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    assert.deepEqual(reactedMessages.data.messages[0].reactions, [
+      { emoji: "🙏", count: 1, reactedByMe: false },
+    ]);
+    const invalidReaction = await call(
+      `/api/chat/messages/${directMessage.data.message.id}/reactions`,
+      { method: "POST", cookie: donorCookie, body: { emoji: "💀" } },
+    );
+    assert.equal(invalidReaction.response.status, 400);
+    const removedReaction = await call(
+      `/api/chat/messages/${directMessage.data.message.id}/reactions`,
+      { method: "POST", cookie: donorCookie, body: { emoji: "🙏" } },
+    );
+    assert.equal(removedReaction.response.status, 200);
+    const unreactedMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    assert.deepEqual(unreactedMessages.data.messages[0].reactions, []);
     const donorUnread = await call("/api/chat/conversations", { cookie: donorCookie });
     assert.ok(
       donorUnread.data.conversations.find((item) => item.id === direct.data.conversationId).unreadCount > 0,

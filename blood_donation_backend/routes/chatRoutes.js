@@ -9,6 +9,8 @@ import {
   reportChatUser,
   searchChatUsers,
   sendChatMessage,
+  streamChatEvents,
+  toggleChatReaction,
   unblockChatUser,
 } from "../controllers/chatController.js";
 import { requireAuth } from "../middleware/authenticate.js";
@@ -16,6 +18,7 @@ import { requireAuth } from "../middleware/authenticate.js";
 const router = express.Router();
 
 router.use(requireAuth);
+router.get("/events", streamChatEvents);
 router.get("/users", searchChatUsers);
 router.post("/users/:userId/report", reportChatUser);
 router.get("/blocks", listBlockedChatUsers);
@@ -25,6 +28,7 @@ router.get("/conversations", listChatConversations);
 router.post("/conversations", createDirectConversation);
 router.get("/conversations/:conversationId/messages", getChatMessages);
 router.post("/conversations/:conversationId/messages", sendChatMessage);
+router.post("/messages/:messageId/reactions", toggleChatReaction);
 router.post("/messages/:messageId/report", reportChatMessage);
 
 export default router;
