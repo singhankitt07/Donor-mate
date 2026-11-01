@@ -156,6 +156,46 @@ export const updateChatReport = async (req, res) => {
   }
 };
 
+export const updateChatPin = async (req, res) => {
+  const pinned = req.body?.pinned;
+  if (typeof pinned !== "boolean") {
+    return res.status(400).json({ message: "Choose whether to pin or unpin the message." });
+  }
+  try {
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `SELECT message.id, message.conversation_id
+       FROM chat_messages AS message
+       JOIN chat_conversations AS conversation ON conversation.id = message.conversation_id
+       WHERE message.id = $1 AND message.status = 'visible'
+         AND conversation.kind = 'community'`,
+      [req.params.messageId],
+    );
+    if (!rows[0]) return res.status(404).json({ message: "That community message is not available." });
+    if (pinned) {
+      await pool.query(
+        `INSERT INTO chat_pinned_messages (conversation_id, message_id, pinned_by)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (conversation_id) DO UPDATE
+         SET message_id = EXCLUDED.message_id,
+             pinned_by = EXCLUDED.pinned_by,
+             pinned_at = NOW()`,
+        [rows[0].conversation_id, rows[0].id, req.user.id],
+      );
+    } else {
+      await pool.query(
+        "DELETE FROM chat_pinned_messages WHERE conversation_id = $1 AND message_id = $2",
+        [rows[0].conversation_id, rows[0].id],
+      );
+    }
+    await pool.query("SELECT pg_notify('chat_messages', $1)", [rows[0].conversation_id]);
+    return res.status(200).json({ pinned });
+  } catch (error) {
+    console.error("Update chat pin failed:", error.message);
+    return res.status(500).json({ message: "Unable to update the pinned message right now." });
+  }
+};
+
 export const updateSafetyReportStatus = async (req, res) => {
   const { status } = req.body ?? {};
   if (!["reviewed", "dismissed"].includes(status)) {

@@ -3,14 +3,18 @@ import {
   blockChatUser,
   createDirectConversation,
   getChatMessages,
+  getChatPreferences,
   listBlockedChatUsers,
   listChatConversations,
+  searchChatMessages,
   reportChatMessage,
   reportChatUser,
   searchChatUsers,
   sendChatMessage,
   streamChatEvents,
   toggleChatReaction,
+  updateChatPresence,
+  updateChatPreferences,
   unblockChatUser,
 } from "../controllers/chatController.js";
 import { requireAuth } from "../middleware/authenticate.js";
@@ -19,6 +23,10 @@ const router = express.Router();
 
 router.use(requireAuth);
 router.get("/events", streamChatEvents);
+router.get("/messages/search", searchChatMessages);
+router.get("/preferences", getChatPreferences);
+router.patch("/preferences", updateChatPreferences);
+router.post("/presence", updateChatPresence);
 router.get("/users", searchChatUsers);
 router.post("/users/:userId/report", reportChatUser);
 router.get("/blocks", listBlockedChatUsers);

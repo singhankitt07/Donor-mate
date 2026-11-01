@@ -2,6 +2,7 @@ import express from "express";
 import {
   getAdminOverview,
   updateAccountStatus,
+  updateChatPin,
   updateChatReport,
   updateRequestStatus,
   updateSafetyReportStatus,
@@ -16,5 +17,6 @@ router.patch("/users/:userId/status", updateAccountStatus);
 router.patch("/requests/:requestId/status", updateRequestStatus);
 router.patch("/reports/:reportId/status", updateSafetyReportStatus);
 router.patch("/chat-reports/:reportId", updateChatReport);
+router.patch("/chat-messages/:messageId/pin", updateChatPin);
 
 export default router;

@@ -12,6 +12,8 @@ type Conversation = {
   id: string;
   kind: "community" | "direct";
   name: string;
+  topic: string | null;
+  muted: boolean;
   otherUserId: string | null;
   lastMessage: string | null;
   lastMessageAt: string | null;
@@ -25,6 +27,10 @@ type ChatMessage = {
   sender_id: string;
   sender_name: string;
   reactions: MessageReaction[];
+  parent_message_id?: string | null;
+  parent_body?: string | null;
+  parent_sender_name?: string | null;
+  pinned?: boolean;
   delivery?: "sending";
   localConversationId?: string;
 };
@@ -47,6 +53,11 @@ type BlockedMember = {
 };
 
 type ReportTarget = { kind: "message"; id: string } | { kind: "user"; id: string };
+type ChatPresence = {
+  onlineCount: number;
+  typingMembers: string[];
+  otherOnline: boolean;
+};
 
 const messageEmojis = ["😀", "😂", "🥰", "🙏", "❤️", "👍", "🎉", "🩸", "✨", "🤗"];
 const quickReactions = ["❤️", "👍", "🙏", "🎉", "😊"];
@@ -61,6 +72,12 @@ export default function ChatPage() {
   const [search, setSearch] = useState("");
   const [searchResults, setSearchResults] = useState<ChatMember[]>([]);
   const [messageBody, setMessageBody] = useState("");
+  const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
+  const [messageSearch, setMessageSearch] = useState("");
+  const [messageSearchResults, setMessageSearchResults] = useState<ChatMessage[]>([]);
+  const [pinnedMessage, setPinnedMessage] = useState<Pick<ChatMessage, "id" | "body" | "sender_name"> | null>(null);
+  const [presence, setPresence] = useState<ChatPresence>({ onlineCount: 0, typingMembers: [], otherOnline: false });
+  const [showOnline, setShowOnline] = useState(true);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [reportDetails, setReportDetails] = useState("");
   const [error, setError] = useState("");
@@ -71,10 +88,16 @@ export default function ChatPage() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const messageInputRef = useRef<HTMLTextAreaElement>(null);
   const activeConversationIdRef = useRef("");
+  const typingRef = useRef(false);
+  const typingTimeoutRef = useRef<number | null>(null);
+  const mutedConversationIdsRef = useRef(new Set<string>());
   const activeConversation = conversations.find((conversation) => conversation.id === activeId);
   const otherUserId = activeConversation?.kind === "direct"
     ? activeConversation.otherUserId
     : null;
+  mutedConversationIdsRef.current = new Set(
+    conversations.filter((conversation) => conversation.muted).map((conversation) => conversation.id),
+  );
 
   async function loadConversations() {
     const result = await apiRequest<{ conversations: Conversation[] }>("/api/chat/conversations");
@@ -91,6 +114,11 @@ export default function ChatPage() {
     setBlockedUsers(result.blockedUsers);
   }
 
+  async function loadChatPreferences() {
+    const result = await apiRequest<{ showOnline: boolean }>("/api/chat/preferences");
+    setShowOnline(result.showOnline);
+  }
+
   useEffect(() => {
     let active = true;
     async function initialize() {
@@ -98,7 +126,7 @@ export default function ChatPage() {
         const profile = await apiRequest<{ user: User }>("/api/auth/me");
         if (!active) return;
         setUser(profile.user);
-        await Promise.all([loadConversations(), loadBlockedUsers()]);
+        await Promise.all([loadConversations(), loadBlockedUsers(), loadChatPreferences()]);
       } catch (reason) {
         if (reason instanceof ApiError && reason.status === 401) {
           router.replace("/login?next=%2Fchat");
@@ -122,16 +150,40 @@ export default function ChatPage() {
     }
     setMessages([]);
     setLive(false);
+    setPresence({ onlineCount: 0, typingMembers: [], otherOnline: false });
+    setPinnedMessage(null);
+    setMessageSearchResults([]);
+    setReplyTarget(null);
     let active = true;
     let requestInProgress = false;
-    async function refreshMessages() {
+    const knownMessageIds = new Set<string>();
+    async function refreshMessages(notify = false) {
       if (requestInProgress) return;
       requestInProgress = true;
       try {
-        const result = await apiRequest<{ messages: ChatMessage[] }>(
+        const result = await apiRequest<{ messages: ChatMessage[]; pinnedMessage: typeof pinnedMessage }>(
           `/api/chat/conversations/${encodeURIComponent(activeId)}/messages`,
         );
         if (active) {
+          setPinnedMessage(result.pinnedMessage);
+          if (
+            notify &&
+            document.visibilityState === "hidden" &&
+            !mutedConversationIdsRef.current.has(activeId) &&
+            "Notification" in window &&
+            Notification.permission === "granted"
+          ) {
+            const incoming = result.messages.find(
+              (message) => !knownMessageIds.has(message.id) && message.sender_id !== user?._id,
+            );
+            if (incoming) {
+              new Notification(incoming.sender_name, {
+                body: incoming.body.slice(0, 140),
+                tag: `donor-mate-${incoming.id}`,
+              });
+            }
+          }
+          for (const message of result.messages) knownMessageIds.add(message.id);
           setMessages((current) => {
             const pending = current.filter((message) =>
               message.delivery === "sending" && message.localConversationId === activeId,
@@ -160,13 +212,15 @@ export default function ChatPage() {
       void refreshMessages();
     };
     const handleMessageEvent = () => {
-      void refreshMessages();
+      void refreshMessages(true);
       void loadConversations().catch((reason: unknown) => {
         setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
       });
     };
     stream.addEventListener("message", handleMessageEvent);
-    stream.addEventListener("ready", handleMessageEvent);
+    stream.addEventListener("ready", () => {
+      void refreshMessages();
+    });
     const fallbackInterval = window.setInterval(() => {
       if (document.visibilityState === "visible") void refreshMessages();
     }, 20000);
@@ -174,6 +228,28 @@ export default function ChatPage() {
       active = false;
       stream.close();
       window.clearInterval(fallbackInterval);
+    };
+  }, [activeId, user?._id]);
+
+  useEffect(() => {
+    if (!activeId) return;
+    let active = true;
+    async function refreshPresence() {
+      try {
+        const result = await apiRequest<ChatPresence>("/api/chat/presence", {
+          method: "POST",
+          body: JSON.stringify({ conversationId: activeId, typing: typingRef.current }),
+        });
+        if (active && activeConversationIdRef.current === activeId) setPresence(result);
+      } catch (reason) {
+        if (active) setError(reason instanceof Error ? reason.message : "Chat presence could not be refreshed.");
+      }
+    }
+    void refreshPresence();
+    const interval = window.setInterval(() => void refreshPresence(), 7000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
     };
   }, [activeId]);
 
@@ -189,6 +265,105 @@ export default function ChatPage() {
     }, 20000);
     return () => window.clearInterval(interval);
   }, []);
+
+  async function searchMessages(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const query = messageSearch.trim();
+    if (!activeId || query.length < 2) return;
+    setError("");
+    try {
+      const result = await apiRequest<{ messages: ChatMessage[] }>(
+        `/api/chat/messages/search?conversationId=${encodeURIComponent(activeId)}&q=${encodeURIComponent(query)}`,
+      );
+      setMessageSearchResults(result.messages);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Message search failed.");
+    }
+  }
+
+  async function updateRoomMute(muted: boolean) {
+    if (!activeId) return;
+    setError("");
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ conversationId: activeId, muted }),
+      });
+      await loadConversations();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Notification preference could not be saved.");
+    }
+  }
+
+  async function updatePresencePrivacy(show: boolean) {
+    setError("");
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ showOnline: show }),
+      });
+      setShowOnline(show);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Privacy preference could not be saved.");
+    }
+  }
+
+  async function enableBrowserNotifications() {
+    if (!("Notification" in window)) {
+      setError("This browser does not support desktop notifications.");
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission === "denied") {
+      setError("Desktop notifications are blocked in your browser settings.");
+    }
+  }
+
+  async function setTypingState(typing: boolean) {
+    const conversationId = activeId;
+    if (!conversationId) return;
+    typingRef.current = typing;
+    try {
+      const result = await apiRequest<ChatPresence>("/api/chat/presence", {
+        method: "POST",
+        body: JSON.stringify({ conversationId, typing }),
+      });
+      if (activeConversationIdRef.current === conversationId) setPresence(result);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Typing status could not be updated.");
+    }
+  }
+
+  function handleMessageBodyChange(value: string) {
+    setMessageBody(value);
+    if (!activeId) return;
+    if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
+    if (value.trim()) void setTypingState(true);
+    typingTimeoutRef.current = window.setTimeout(() => {
+      typingTimeoutRef.current = null;
+      void setTypingState(false);
+    }, 2200);
+  }
+
+  async function updatePinnedMessage(messageId: string, pinned: boolean) {
+    setError("");
+    try {
+      await apiRequest(`/api/admin/chat-messages/${encodeURIComponent(messageId)}/pin`, {
+        method: "PATCH",
+        body: JSON.stringify({ pinned }),
+      });
+      const result = await apiRequest<{ messages: ChatMessage[]; pinnedMessage: typeof pinnedMessage }>(
+        `/api/chat/conversations/${encodeURIComponent(activeId)}/messages`,
+      );
+      setPinnedMessage(result.pinnedMessage);
+      setMessages((current) => current.map((message) => ({
+        ...message,
+        pinned: message.id === messageId ? pinned : false,
+      })));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Pinned message could not be updated.");
+    }
+  }
 
   async function searchMembers(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -224,6 +399,7 @@ export default function ChatPage() {
     const body = messageBody.trim();
     if (!activeId || !body || sending) return;
     const conversationId = activeId;
+    const replyingTo = replyTarget;
     const temporaryId = `sending-${Date.now()}`;
     const pendingMessage: ChatMessage = {
       id: temporaryId,
@@ -232,19 +408,26 @@ export default function ChatPage() {
       sender_id: user?._id ?? "",
       sender_name: user?.name ?? "You",
       reactions: [],
+      parent_message_id: replyingTo?.id ?? null,
+      parent_body: replyingTo?.body ?? null,
+      parent_sender_name: replyingTo?.sender_name ?? null,
       delivery: "sending",
       localConversationId: conversationId,
     };
     setError("");
     setSending(true);
     setMessageBody("");
+    setReplyTarget(null);
+    if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
+    typingTimeoutRef.current = null;
+    void setTypingState(false);
     setMessages((current) => [...current, pendingMessage]);
     try {
       const result = await apiRequest<{ message: ChatMessage }>(
         `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
         {
           method: "POST",
-          body: JSON.stringify({ body }),
+          body: JSON.stringify({ body, parentMessageId: replyingTo?.id }),
         },
       );
       setMessages((current) => {
@@ -252,7 +435,12 @@ export default function ChatPage() {
           return current.filter((message) => message.id !== temporaryId);
         }
         return current.map((message) =>
-          message.id === temporaryId ? { ...result.message, reactions: [] } : message,
+          message.id === temporaryId ? {
+            ...result.message,
+            reactions: [],
+            parent_body: replyingTo?.body ?? null,
+            parent_sender_name: replyingTo?.sender_name ?? null,
+          } : message,
         );
       });
       void loadConversations().catch((reason: unknown) => {
@@ -396,12 +584,36 @@ export default function ChatPage() {
                 </span>
                 <span className="chat-conversation-copy">
                   <b>{conversation.name}</b>
-                  <small>{conversation.lastMessage ?? (conversation.kind === "community" ? "Welcome to the community room" : "Start a conversation")}</small>
+                  <small>{conversation.muted ? "Muted · " : ""}{conversation.lastMessage ?? conversation.topic ?? "Start a conversation"}</small>
                 </span>
                 {conversation.unreadCount > 0 && <span className="chat-unread">{conversation.unreadCount}</span>}
               </button>
             ))}
           </div>
+          <div className="chat-settings">
+            <label>
+              <input
+                type="checkbox"
+                checked={showOnline}
+                onChange={(event) => void updatePresencePrivacy(event.target.checked)}
+              />
+              Show me as online
+            </label>
+            <button type="button" onClick={() => void enableBrowserNotifications()}>
+              {typeof Notification !== "undefined" && Notification.permission === "granted"
+                ? "Desktop notifications enabled"
+                : "Enable desktop notifications"}
+            </button>
+          </div>
+          <details className="chat-rules">
+            <summary>Community guidelines</summary>
+            <ul>
+              <li>Be kind and respectful; do not harass or discriminate.</li>
+              <li>Never share private contact, address, or medical details in chat.</li>
+              <li>Do not use chat for emergencies; contact local emergency services.</li>
+              <li>Report concerning messages to the Donor Mate review team.</li>
+            </ul>
+          </details>
           <form className="chat-search" onSubmit={searchMembers}>
             <label htmlFor="chat-member-search">Start a private conversation</label>
             <div className="chat-search-row">
@@ -461,40 +673,97 @@ export default function ChatPage() {
                 <span className="chat-panel-copy">
                   <b>{activeConversation.name}</b>
                   <small>
-                    {activeConversation.kind === "community" ? "Shared community room" : "Private conversation"}
+                    {activeConversation.kind === "community"
+                      ? `${activeConversation.topic ?? "Community room"} · ${presence.onlineCount} online`
+                      : presence.otherOnline ? "Online now" : "Private conversation"}
                     {" · "}{live ? "Live" : "Reconnecting…"}
                   </small>
                 </span>
-                {otherUserId && (
-                  <div className="chat-header-actions">
+                <div className="chat-header-actions">
+                  {activeConversation.kind === "community" && (
                     <button
                       className="button button-outline button-small"
                       type="button"
-                      onClick={() => setReportTarget({ kind: "user", id: otherUserId })}
+                      onClick={() => void updateRoomMute(!activeConversation.muted)}
                     >
-                      Report member
+                      {activeConversation.muted ? "Unmute room" : "Mute room"}
                     </button>
-                    <button
-                      className="button button-outline button-small"
-                      type="button"
-                      onClick={() => void blockMember(otherUserId)}
-                    >
-                      Block
-                    </button>
-                  </div>
-                )}
+                  )}
+                  {otherUserId && (
+                    <>
+                      <button
+                        className="button button-outline button-small"
+                        type="button"
+                        onClick={() => setReportTarget({ kind: "user", id: otherUserId })}
+                      >
+                        Report member
+                      </button>
+                      <button
+                        className="button button-outline button-small"
+                        type="button"
+                        onClick={() => void blockMember(otherUserId)}
+                      >
+                        Block
+                      </button>
+                    </>
+                  )}
+                </div>
               </header>
+              {pinnedMessage && (
+                <div className="chat-pinned-message">
+                  <b>📌 Pinned by a moderator · {pinnedMessage.sender_name}</b>
+                  <span>{pinnedMessage.body}</span>
+                </div>
+              )}
+              <form className="chat-message-search" onSubmit={searchMessages}>
+                <label className="visually-hidden" htmlFor="chat-message-search">Search messages in this conversation</label>
+                <input
+                  id="chat-message-search"
+                  value={messageSearch}
+                  onChange={(event) => setMessageSearch(event.target.value)}
+                  minLength={2}
+                  maxLength={100}
+                  placeholder="Search messages in this room"
+                />
+                <button className="button button-outline button-small" type="submit">Search</button>
+                {messageSearchResults.length > 0 && (
+                  <button className="button button-outline button-small" type="button" onClick={() => setMessageSearchResults([])}>
+                    Clear results
+                  </button>
+                )}
+              </form>
+              {messageSearchResults.length > 0 && (
+                <div className="chat-search-results chat-message-search-results" aria-label="Message search results">
+                  {messageSearchResults.map((result) => (
+                    <button
+                      key={result.id}
+                      type="button"
+                      onClick={() => document.getElementById(`chat-message-${result.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                    >
+                      <span><b>{result.sender_name}</b><small>{result.body}</small></span>
+                      <span>{new Date(result.created_at).toLocaleDateString()}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="chat-message-list" aria-live="polite">
                 {messages.length ? messages.map((message) => (
                   <article
                     className={`chat-message ${message.sender_id === user._id ? "chat-message-own" : ""}`}
                     key={message.id}
+                    id={`chat-message-${message.id}`}
                   >
                     <div className="chat-message-meta">
                       <b>{message.sender_id === user._id ? "You" : message.sender_name}</b>
                       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
                       {message.delivery && <small className="chat-message-delivery">Sending…</small>}
                     </div>
+                    {message.parent_body && (
+                      <blockquote className="chat-reply-quote">
+                        <b>{message.parent_sender_name ?? "Member"} wrote</b>
+                        <span>{message.parent_body}</span>
+                      </blockquote>
+                    )}
                     <p>{message.body}</p>
                     <div className="chat-reactions" aria-label="React to message">
                       {quickReactions.map((emoji) => {
@@ -514,6 +783,20 @@ export default function ChatPage() {
                         );
                       })}
                     </div>
+                    <div className="chat-message-actions">
+                      <button type="button" onClick={() => {
+                        setReplyTarget(message);
+                        messageInputRef.current?.focus();
+                      }}>Reply</button>
+                      {user.isAdmin && activeConversation.kind === "community" && (
+                        <button
+                          type="button"
+                          onClick={() => void updatePinnedMessage(message.id, !message.pinned)}
+                        >
+                          {message.pinned ? "Unpin" : "Pin"}
+                        </button>
+                      )}
+                    </div>
                     {message.sender_id !== user._id && (
                       <button
                         className="chat-report-link"
@@ -529,6 +812,11 @@ export default function ChatPage() {
                     <b>No messages yet</b>
                     <p>Start with a kind hello. Avoid sharing phone numbers, addresses, or detailed medical information here.</p>
                   </div>
+                )}
+                {presence.typingMembers.length > 0 && (
+                  <p className="chat-typing-indicator" role="status">
+                    {presence.typingMembers.join(", ")} {presence.typingMembers.length === 1 ? "is" : "are"} typing…
+                  </p>
                 )}
                 <div ref={bottomRef} />
               </div>
@@ -552,6 +840,12 @@ export default function ChatPage() {
                   </div>
                 </form>
               )}
+              {replyTarget && (
+                <div className="chat-reply-composer">
+                  <span>Replying to <b>{replyTarget.sender_name}</b>: {replyTarget.body.slice(0, 100)}</span>
+                  <button type="button" onClick={() => setReplyTarget(null)}>Cancel reply</button>
+                </div>
+              )}
               <form className="chat-compose" onSubmit={sendMessage}>
                 <div className="chat-emoji-picker" aria-label="Add an emoji">
                   {messageEmojis.map((emoji) => (
@@ -565,7 +859,7 @@ export default function ChatPage() {
                   id="chat-message"
                   ref={messageInputRef}
                   value={messageBody}
-                  onChange={(event) => setMessageBody(event.target.value)}
+                  onChange={(event) => handleMessageBodyChange(event.target.value)}
                   onKeyDown={handleComposerKeyDown}
                   maxLength={2000}
                   rows={2}

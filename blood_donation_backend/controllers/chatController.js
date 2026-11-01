@@ -48,15 +48,17 @@ const findConversationForUser = async (pool, conversationId, userId) => {
 export const listChatConversations = async (req, res) => {
   try {
     const { rows } = await getPool().query(
-      `SELECT conversation.id, conversation.kind, conversation.name,
+      `SELECT conversation.id, conversation.kind, conversation.name, conversation.topic,
               other.id AS other_user_id, other.name AS other_user_name,
               latest.body AS last_message, latest.created_at AS last_message_at,
+              COALESCE(preferences.muted, false) AS muted,
               (SELECT COUNT(*)::int
                FROM chat_messages AS unread
                WHERE unread.conversation_id = conversation.id
                  AND unread.status = 'visible'
                  AND unread.sender_id <> $1
                  AND unread.created_at > COALESCE(reads.last_read_at, 'epoch'::timestamptz)
+                 AND NOT COALESCE(preferences.muted, false)
                  AND NOT EXISTS (
                    SELECT 1 FROM chat_blocks
                    WHERE user_id = $1 AND blocked_user_id = unread.sender_id
@@ -71,6 +73,8 @@ export const listChatConversations = async (req, res) => {
         END
        LEFT JOIN chat_conversation_reads AS reads
          ON reads.conversation_id = conversation.id AND reads.user_id = $1
+       LEFT JOIN chat_conversation_preferences AS preferences
+         ON preferences.conversation_id = conversation.id AND preferences.user_id = $1
        LEFT JOIN LATERAL (
          SELECT body, created_at
          FROM chat_messages
@@ -78,7 +82,7 @@ export const listChatConversations = async (req, res) => {
          ORDER BY created_at DESC, id DESC
          LIMIT 1
        ) AS latest ON true
-       WHERE conversation.id = 'community'
+       WHERE conversation.kind = 'community'
           OR (
             conversation.kind = 'direct'
             AND (conversation.participant_one_id = $1 OR conversation.participant_two_id = $1)
@@ -97,6 +101,8 @@ export const listChatConversations = async (req, res) => {
         id: conversation.id,
         kind: conversation.kind,
         name: conversation.kind === "community" ? conversation.name : conversation.other_user_name,
+        topic: conversation.topic,
+        muted: conversation.muted,
         otherUserId: conversation.other_user_id,
         lastMessage: conversation.last_message,
         lastMessageAt: conversation.last_message_at,
@@ -106,6 +112,151 @@ export const listChatConversations = async (req, res) => {
   } catch (error) {
     console.error("List chat conversations failed:", error.message);
     return res.status(500).json({ message: "Unable to load conversations right now." });
+  }
+};
+
+export const searchChatMessages = async (req, res) => {
+  const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const conversationId = typeof req.query.conversationId === "string"
+    ? req.query.conversationId
+    : "";
+  if (query.length < 2 || query.length > 100 || !conversationId) {
+    return res.status(400).json({ message: "Choose a conversation and enter 2 to 100 characters to search." });
+  }
+  try {
+    const pool = getPool();
+    const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+    if (!conversation) return res.status(404).json({ message: "Conversation not found." });
+    const { rows } = await pool.query(
+      `SELECT message.id, message.body, message.created_at, message.sender_id,
+              sender.name AS sender_name
+       FROM chat_messages AS message
+       JOIN users AS sender ON sender.id = message.sender_id
+       WHERE message.conversation_id = $1
+         AND message.status = 'visible'
+         AND message.body ILIKE $2
+         AND (message.sender_id = $3 OR NOT EXISTS (
+           SELECT 1 FROM chat_blocks
+           WHERE user_id = $3 AND blocked_user_id = message.sender_id
+         ))
+       ORDER BY message.created_at DESC
+       LIMIT 20`,
+      [conversation.id, `%${query}%`, req.user.id],
+    );
+    return res.status(200).json({ messages: rows });
+  } catch (error) {
+    console.error("Search chat messages failed:", error.message);
+    return res.status(500).json({ message: "Unable to search messages right now." });
+  }
+};
+
+export const getChatPreferences = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT
+         COALESCE((
+           SELECT json_agg(json_build_object(
+             'conversationId', conversation_id, 'muted', muted
+           ))
+           FROM chat_conversation_preferences
+           WHERE user_id = $1
+         ), '[]'::json) AS conversations,
+         COALESCE((
+           SELECT show_online FROM chat_user_preferences WHERE user_id = $1
+         ), true) AS show_online`,
+      [req.user.id],
+    );
+    return res.status(200).json({
+      conversations: rows[0].conversations,
+      showOnline: rows[0].show_online,
+    });
+  } catch (error) {
+    console.error("Load chat preferences failed:", error.message);
+    return res.status(500).json({ message: "Unable to load chat preferences right now." });
+  }
+};
+
+export const updateChatPreferences = async (req, res) => {
+  const { conversationId, muted, showOnline } = req.body ?? {};
+  if (
+    (conversationId !== undefined &&
+      (typeof conversationId !== "string" || typeof muted !== "boolean")) ||
+    (showOnline !== undefined && typeof showOnline !== "boolean") ||
+    (conversationId === undefined && showOnline === undefined)
+  ) {
+    return res.status(400).json({ message: "Choose a valid chat notification or presence preference." });
+  }
+  try {
+    const pool = getPool();
+    if (conversationId !== undefined) {
+      const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+      if (!conversation) return res.status(404).json({ message: "Conversation not found." });
+      await pool.query(
+        `INSERT INTO chat_conversation_preferences (conversation_id, user_id, muted)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (conversation_id, user_id) DO UPDATE SET muted = EXCLUDED.muted`,
+        [conversation.id, req.user.id, muted],
+      );
+    }
+    if (showOnline !== undefined) {
+      await pool.query(
+        `INSERT INTO chat_user_preferences (user_id, show_online)
+         VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE
+         SET show_online = EXCLUDED.show_online, updated_at = NOW()`,
+        [req.user.id, showOnline],
+      );
+    }
+    return res.status(200).json({ message: "Chat preferences updated." });
+  } catch (error) {
+    console.error("Update chat preferences failed:", error.message);
+    return res.status(500).json({ message: "Unable to update chat preferences right now." });
+  }
+};
+
+export const updateChatPresence = async (req, res) => {
+  const conversationId = typeof req.body?.conversationId === "string"
+    ? req.body.conversationId
+    : "";
+  const typing = req.body?.typing === true;
+  try {
+    const pool = getPool();
+    const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+    if (!conversation) return res.status(404).json({ message: "Conversation not found." });
+    await pool.query(
+      `INSERT INTO chat_presence (user_id, conversation_id, typing_updated_at, last_seen_at)
+       VALUES ($1, $2, CASE WHEN $3 THEN NOW() ELSE NULL END, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+       SET conversation_id = EXCLUDED.conversation_id,
+           typing_updated_at = CASE WHEN $3 THEN NOW() ELSE NULL END,
+           last_seen_at = NOW()`,
+      [req.user.id, conversation.id, typing],
+    );
+    const { rows } = await pool.query(
+      `SELECT user_row.id, user_row.name,
+              presence.last_seen_at > NOW() - INTERVAL '60 seconds' AS online,
+              presence.typing_updated_at > NOW() - INTERVAL '8 seconds' AS typing
+       FROM chat_presence AS presence
+       JOIN users AS user_row ON user_row.id = presence.user_id
+       LEFT JOIN chat_user_preferences AS preferences ON preferences.user_id = user_row.id
+       WHERE presence.conversation_id = $1
+         AND presence.user_id <> $2
+         AND presence.last_seen_at > NOW() - INTERVAL '60 seconds'
+         AND COALESCE(preferences.show_online, true)
+         AND (user_row.status <> 'suspended')
+         AND ($3 = 'community' OR presence.user_id = $4)
+       ORDER BY user_row.name
+       LIMIT 50`,
+      [conversation.id, req.user.id, conversation.kind, conversation.other_user_id],
+    );
+    return res.status(200).json({
+      onlineCount: rows.filter((member) => member.online).length,
+      typingMembers: rows.filter((member) => member.typing).map((member) => member.name),
+      otherOnline: rows.some((member) => member.online),
+    });
+  } catch (error) {
+    console.error("Update chat presence failed:", error.message);
+    return res.status(500).json({ message: "Unable to update chat presence right now." });
   }
 };
 
@@ -189,7 +340,13 @@ export const getChatMessages = async (req, res) => {
 
     const { rows } = await pool.query(
       `SELECT message.id, message.body, message.created_at, message.sender_id,
-              sender.name AS sender_name,
+              message.parent_message_id, sender.name AS sender_name,
+              parent.body AS parent_body,
+              parent_sender.name AS parent_sender_name,
+              EXISTS (
+                SELECT 1 FROM chat_pinned_messages AS pin
+                WHERE pin.message_id = message.id
+              ) AS pinned,
               COALESCE((
                 SELECT json_agg(json_build_object(
                   'emoji', reaction_totals.emoji,
@@ -206,6 +363,9 @@ export const getChatMessages = async (req, res) => {
               ), '[]'::json) AS reactions
        FROM chat_messages AS message
        JOIN users AS sender ON sender.id = message.sender_id
+       LEFT JOIN chat_messages AS parent
+         ON parent.id = message.parent_message_id AND parent.status = 'visible'
+       LEFT JOIN users AS parent_sender ON parent_sender.id = parent.sender_id
        WHERE message.conversation_id = $1
          AND message.status = 'visible'
          AND (message.sender_id = $2 OR NOT EXISTS (
@@ -217,6 +377,14 @@ export const getChatMessages = async (req, res) => {
       [conversation.id, req.user.id, messageLimit],
     );
     const messages = rows.reverse();
+    const { rows: pinnedRows } = await pool.query(
+      `SELECT message.id, message.body, message.sender_id, sender.name AS sender_name
+       FROM chat_pinned_messages AS pin
+       JOIN chat_messages AS message ON message.id = pin.message_id
+       JOIN users AS sender ON sender.id = message.sender_id
+       WHERE pin.conversation_id = $1 AND message.status = 'visible'`,
+      [conversation.id],
+    );
     const latestMessageId = messages.at(-1)?.id;
     if (latestMessageId) {
       await pool.query(
@@ -231,7 +399,7 @@ export const getChatMessages = async (req, res) => {
         [conversation.id, req.user.id, latestMessageId],
       );
     }
-    return res.status(200).json({ messages });
+    return res.status(200).json({ messages, pinnedMessage: pinnedRows[0] ?? null });
   } catch (error) {
     console.error("Load chat messages failed:", error.message);
     return res.status(500).json({ message: "Unable to load messages right now." });
@@ -240,6 +408,9 @@ export const getChatMessages = async (req, res) => {
 
 export const sendChatMessage = async (req, res) => {
   const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
+  const parentMessageId = typeof req.body?.parentMessageId === "string"
+    ? req.body.parentMessageId.trim()
+    : null;
   if (!body || body.length > 2000) {
     return res.status(400).json({ message: "Messages must contain between 1 and 2,000 characters." });
   }
@@ -249,18 +420,29 @@ export const sendChatMessage = async (req, res) => {
     if (!conversation) {
       return res.status(404).json({ message: "Conversation not found." });
     }
+    if (parentMessageId) {
+      const { rows: parentRows } = await pool.query(
+        `SELECT id FROM chat_messages
+         WHERE id = $1 AND conversation_id = $2 AND status = 'visible'`,
+        [parentMessageId, conversation.id],
+      );
+      if (!parentRows[0]) {
+        return res.status(404).json({ message: "The message you are replying to is not available." });
+      }
+    }
     const { rows } = await pool.query(
       `WITH sent AS (
-         INSERT INTO chat_messages (conversation_id, sender_id, body)
-         VALUES ($1, $2, $3)
-         RETURNING id, conversation_id, body, created_at, sender_id
+         INSERT INTO chat_messages (conversation_id, sender_id, body, parent_message_id)
+         VALUES ($1, $2, $3, $4)
+         RETURNING id, conversation_id, body, created_at, sender_id, parent_message_id
        )
        SELECT sent.id, sent.body, sent.created_at, sent.sender_id,
+              sent.parent_message_id,
               sender.name AS sender_name,
               pg_notify('chat_messages', sent.conversation_id) AS notified
        FROM sent
        JOIN users AS sender ON sender.id = sent.sender_id`,
-      [conversation.id, req.user.id, body],
+      [conversation.id, req.user.id, body, parentMessageId],
     );
     return res.status(201).json({
       message: rows[0],

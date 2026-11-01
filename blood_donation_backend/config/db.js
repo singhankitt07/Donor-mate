@@ -150,6 +150,7 @@ export const connectDB = async () => {
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
           kind TEXT NOT NULL CHECK (kind IN ('community', 'direct')),
           name TEXT,
+          topic TEXT,
           created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
           participant_one_id TEXT REFERENCES users(id) ON DELETE CASCADE,
           participant_two_id TEXT REFERENCES users(id) ON DELETE CASCADE,
@@ -160,8 +161,26 @@ export const connectDB = async () => {
                 AND participant_two_id IS NOT NULL AND participant_one_id <> participant_two_id)
           )
         );
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS topic TEXT;
         INSERT INTO chat_conversations (id, kind, name)
         VALUES ('community', 'community', 'Community')
+        ON CONFLICT (id) DO NOTHING;
+        UPDATE chat_conversations
+        SET topic = CASE id
+          WHEN 'community' THEN 'General community'
+          WHEN 'community-donors' THEN 'Donor support'
+          WHEN 'community-questions' THEN 'Blood donation questions'
+          WHEN 'community-wellness' THEN 'Health and wellbeing'
+          WHEN 'community-local' THEN 'Local connections'
+          ELSE COALESCE(topic, name, 'Community')
+        END
+        WHERE kind = 'community';
+        INSERT INTO chat_conversations (id, kind, name, topic)
+        VALUES
+          ('community-donors', 'community', 'Donor support', 'Donor support'),
+          ('community-questions', 'community', 'Donation Q&A', 'Blood donation questions'),
+          ('community-wellness', 'community', 'Wellbeing', 'Health and wellbeing'),
+          ('community-local', 'community', 'Local connections', 'Local connections')
         ON CONFLICT (id) DO NOTHING;
 
         CREATE TABLE IF NOT EXISTS chat_messages (
@@ -169,9 +188,12 @@ export const connectDB = async () => {
           conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
           sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 2000),
+          parent_message_id TEXT REFERENCES chat_messages(id) ON DELETE SET NULL,
           status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS parent_message_id TEXT
+          REFERENCES chat_messages(id) ON DELETE SET NULL;
 
         CREATE TABLE IF NOT EXISTS chat_message_reactions (
           message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
@@ -186,6 +208,33 @@ export const connectDB = async () => {
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           last_read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           PRIMARY KEY (conversation_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_conversation_preferences (
+          conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          muted BOOLEAN NOT NULL DEFAULT false,
+          PRIMARY KEY (conversation_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_user_preferences (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          show_online BOOLEAN NOT NULL DEFAULT true,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_presence (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          typing_updated_at TIMESTAMPTZ,
+          last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_pinned_messages (
+          conversation_id TEXT PRIMARY KEY REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          message_id TEXT NOT NULL UNIQUE REFERENCES chat_messages(id) ON DELETE CASCADE,
+          pinned_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+          pinned_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS chat_blocks (
