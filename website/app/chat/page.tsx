@@ -78,6 +78,7 @@ export default function ChatPage() {
   const [pinnedMessage, setPinnedMessage] = useState<Pick<ChatMessage, "id" | "body" | "sender_name"> | null>(null);
   const [presence, setPresence] = useState<ChatPresence>({ onlineCount: 0, typingMembers: [], otherOnline: false });
   const [showOnline, setShowOnline] = useState(true);
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | "unsupported">("default");
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [reportDetails, setReportDetails] = useState("");
   const [error, setError] = useState("");
@@ -142,6 +143,17 @@ export default function ChatPage() {
   }, [router]);
 
   useEffect(() => {
+    function updateNotificationPermission() {
+      setNotificationPermission(
+        "Notification" in window ? Notification.permission : "unsupported",
+      );
+    }
+    updateNotificationPermission();
+    window.addEventListener("focus", updateNotificationPermission);
+    return () => window.removeEventListener("focus", updateNotificationPermission);
+  }, []);
+
+  useEffect(() => {
     activeConversationIdRef.current = activeId;
     if (!activeId) {
       setMessages([]);
@@ -157,15 +169,30 @@ export default function ChatPage() {
     let active = true;
     let requestInProgress = false;
     const knownMessageIds = new Set<string>();
-    async function refreshMessages(notify = false) {
+    let lastMessageId: string | null = null;
+    async function refreshMessages(notify = false, forceFullRefresh = false) {
       if (requestInProgress) return;
       requestInProgress = true;
       try {
-        const result = await apiRequest<{ messages: ChatMessage[]; pinnedMessage: typeof pinnedMessage }>(
-          `/api/chat/conversations/${encodeURIComponent(activeId)}/messages`,
+        const afterMessageId = lastMessageId && !forceFullRefresh
+          ? `?after=${encodeURIComponent(lastMessageId)}`
+          : "";
+        const result = await apiRequest<{
+          messages: ChatMessage[];
+          pinnedMessage: typeof pinnedMessage;
+          latestMessageId: string | null;
+        }>(
+          `/api/chat/conversations/${encodeURIComponent(activeId)}/messages${afterMessageId}`,
         );
         if (active) {
-          setPinnedMessage(result.pinnedMessage);
+          setLive(true);
+          setPinnedMessage((current) =>
+            current?.id === result.pinnedMessage?.id &&
+            current?.body === result.pinnedMessage?.body &&
+            current?.sender_name === result.pinnedMessage?.sender_name
+              ? current
+              : result.pinnedMessage,
+          );
           if (
             notify &&
             document.visibilityState === "hidden" &&
@@ -177,57 +204,71 @@ export default function ChatPage() {
               (message) => !knownMessageIds.has(message.id) && message.sender_id !== user?._id,
             );
             if (incoming) {
-              new Notification(incoming.sender_name, {
-                body: incoming.body.slice(0, 140),
-                tag: `donor-mate-${incoming.id}`,
-              });
+              try {
+                new Notification(incoming.sender_name, {
+                  body: incoming.body.slice(0, 140),
+                  tag: `donor-mate-${incoming.id}`,
+                });
+              } catch (reason) {
+                setError(reason instanceof Error ? reason.message : "The desktop notification could not be shown.");
+              }
             }
           }
           for (const message of result.messages) knownMessageIds.add(message.id);
-          setMessages((current) => {
-            const pending = current.filter((message) =>
+          if (result.messages.length < 100 && result.latestMessageId) {
+            lastMessageId = result.latestMessageId;
+          }
+          if (result.messages.length > 0) {
+            lastMessageId = result.messages.length < 100
+              ? result.latestMessageId ?? result.messages.at(-1)?.id ?? lastMessageId
+              : result.messages.at(-1)?.id ?? lastMessageId;
+            setMessages((current) => {
+              const receivedIds = new Set(result.messages.map((message) => message.id));
+              if (!afterMessageId) {
+                const pending = current.filter((message) =>
+                  message.delivery === "sending" && message.localConversationId === activeId,
+                );
+                return [
+                  ...result.messages,
+                  ...pending.filter((message) => !receivedIds.has(message.id)),
+                ];
+              }
+              const currentIds = new Set(current.map((message) => message.id));
+              return [
+                ...current,
+                ...result.messages.filter((message) => !currentIds.has(message.id)),
+              ];
+            });
+            void loadConversations().catch((reason: unknown) => {
+              setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+            });
+          } else if (forceFullRefresh) {
+            setMessages((current) => current.filter((message) =>
               message.delivery === "sending" && message.localConversationId === activeId,
-            );
-            const receivedIds = new Set(result.messages.map((message) => message.id));
-            return [
-              ...result.messages,
-              ...pending.filter((message) => !receivedIds.has(message.id)),
-            ];
-          });
+            ));
+          }
         }
       } catch (reason) {
-        if (active) setError(reason instanceof Error ? reason.message : "Messages could not be refreshed.");
+        if (active) {
+          setLive(false);
+          setError(reason instanceof Error ? reason.message : "Messages could not be refreshed.");
+        }
       } finally {
         requestInProgress = false;
       }
     }
 
     void refreshMessages();
-    const stream = new EventSource(
-      `/api/chat/events?conversationId=${encodeURIComponent(activeId)}`,
-    );
-    stream.onopen = () => setLive(true);
-    stream.onerror = () => {
-      setLive(false);
-      void refreshMessages();
-    };
-    const handleMessageEvent = () => {
-      void refreshMessages(true);
-      void loadConversations().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
-      });
-    };
-    stream.addEventListener("message", handleMessageEvent);
-    stream.addEventListener("ready", () => {
-      void refreshMessages();
-    });
     const fallbackInterval = window.setInterval(() => {
-      if (document.visibilityState === "visible") void refreshMessages();
-    }, 20000);
+      void refreshMessages(document.visibilityState === "hidden");
+    }, 3000);
+    const fullRefreshInterval = window.setInterval(() => {
+      void refreshMessages(document.visibilityState === "hidden", true);
+    }, 15000);
     return () => {
       active = false;
-      stream.close();
       window.clearInterval(fallbackInterval);
+      window.clearInterval(fullRefreshInterval);
     };
   }, [activeId, user?._id]);
 
@@ -310,12 +351,27 @@ export default function ChatPage() {
 
   async function enableBrowserNotifications() {
     if (!("Notification" in window)) {
+      setNotificationPermission("unsupported");
       setError("This browser does not support desktop notifications.");
       return;
     }
-    const permission = await Notification.requestPermission();
-    if (permission === "denied") {
-      setError("Desktop notifications are blocked in your browser settings.");
+    try {
+      const permission = Notification.permission === "default"
+        ? await Notification.requestPermission()
+        : Notification.permission;
+      setNotificationPermission(permission);
+      if (permission === "granted") {
+        new Notification("Donor Mate notifications are on", {
+          body: "New chat messages can notify you while this browser tab is open.",
+        });
+        setError("");
+      } else if (permission === "denied") {
+        setError("Desktop notifications are blocked. Allow them for Donor Mate in your browser site settings.");
+      } else {
+        setError("Notification permission was not granted. Choose Allow in the browser prompt to enable notifications.");
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Desktop notifications could not be enabled.");
     }
   }
 
@@ -338,7 +394,7 @@ export default function ChatPage() {
     setMessageBody(value);
     if (!activeId) return;
     if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
-    if (value.trim()) void setTypingState(true);
+    if (value.trim() && !typingRef.current) void setTypingState(true);
     typingTimeoutRef.current = window.setTimeout(() => {
       typingTimeoutRef.current = null;
       void setTypingState(false);
@@ -600,10 +656,23 @@ export default function ChatPage() {
               Show me as online
             </label>
             <button type="button" onClick={() => void enableBrowserNotifications()}>
-              {typeof Notification !== "undefined" && Notification.permission === "granted"
-                ? "Desktop notifications enabled"
-                : "Enable desktop notifications"}
+              {notificationPermission === "granted"
+                ? "Test desktop notifications"
+                : notificationPermission === "denied"
+                  ? "Notifications blocked in browser settings"
+                  : notificationPermission === "unsupported"
+                    ? "Desktop notifications unavailable"
+                    : "Enable desktop notifications"}
             </button>
+            <small role="status">
+              {notificationPermission === "granted"
+                ? "Notifications are enabled. Keep this chat open in a browser tab to receive new-message alerts."
+                : notificationPermission === "denied"
+                  ? "Allow notifications for Donor Mate in your browser site settings."
+                  : notificationPermission === "unsupported"
+                    ? "This browser does not support desktop notifications."
+                    : "Allow notifications in your browser prompt to receive new-message alerts."}
+            </small>
           </div>
           <details className="chat-rules">
             <summary>Community guidelines</summary>

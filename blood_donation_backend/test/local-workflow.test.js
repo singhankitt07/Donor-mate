@@ -318,6 +318,36 @@ if (!enabled) {
       { cookie: requesterCookie },
     );
     assert.deepEqual(unreactedMessages.data.messages[0].reactions, []);
+    const emptyIncrementalMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages?after=${encodeURIComponent(directMessage.data.message.id)}`,
+      { cookie: requesterCookie },
+    );
+    assert.deepEqual(emptyIncrementalMessages.data.messages, []);
+    assert.equal(emptyIncrementalMessages.data.latestMessageId, directMessage.data.message.id);
+    const followUpMessage = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        cookie: donorCookie,
+        body: { body: "Quick cursor follow-up." },
+      },
+    );
+    assert.equal(followUpMessage.response.status, 201, JSON.stringify(followUpMessage.data));
+    const incrementalMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages?after=${encodeURIComponent(directMessage.data.message.id)}`,
+      { cookie: requesterCookie },
+    );
+    assert.deepEqual(
+      incrementalMessages.data.messages.map((message) => message.id),
+      [followUpMessage.data.message.id],
+    );
+    assert.equal(incrementalMessages.data.latestMessageId, followUpMessage.data.message.id);
+    const invalidCursorMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages?after=missing-message`,
+      { cookie: requesterCookie },
+    );
+    assert.equal(invalidCursorMessages.response.status, 200);
+    assert.equal(invalidCursorMessages.data.messages.length, 2);
     const donorUnread = await call("/api/chat/conversations", { cookie: donorCookie });
     assert.ok(
       donorUnread.data.conversations.find((item) => item.id === direct.data.conversationId).unreadCount > 0,

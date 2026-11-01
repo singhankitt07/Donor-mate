@@ -1,6 +1,5 @@
 import app from "./app.js";
 import { connectDB } from "./config/db.js";
-import { startChatEventListener } from "./services/chatEvents.js";
 
 let databaseReady;
 
@@ -34,8 +33,7 @@ export default async function handler(req, res) {
       throw error;
     });
   }
-
   await databaseReady;
-  void startChatEventListener();
+  await databaseReady;
   return app(req, res);
 }

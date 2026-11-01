@@ -4,18 +4,6 @@ import { subscribeToChatEvents } from "../services/chatEvents.js";
 const messageLimit = 100;
 const allowedReactions = new Set(["❤️", "👍", "🙏", "🎉", "😊"]);
 
-const hasBlockedPair = async (pool, firstId, secondId) => {
-  const { rows } = await pool.query(
-    `SELECT EXISTS (
-       SELECT 1 FROM chat_blocks
-       WHERE (user_id = $1 AND blocked_user_id = $2)
-          OR (user_id = $2 AND blocked_user_id = $1)
-     ) AS blocked`,
-    [firstId, secondId],
-  );
-  return rows[0].blocked;
-};
-
 const findConversationForUser = async (pool, conversationId, userId) => {
   const { rows } = await pool.query(
     `SELECT conversation.id, conversation.kind,
@@ -31,18 +19,23 @@ const findConversationForUser = async (pool, conversationId, userId) => {
          conversation.kind = 'community'
          OR conversation.participant_one_id = $2
          OR conversation.participant_two_id = $2
+       )
+       AND (
+         conversation.kind = 'community'
+         OR NOT EXISTS (
+           SELECT 1
+           FROM chat_blocks
+           WHERE (user_id = $2 AND blocked_user_id = CASE
+                    WHEN conversation.participant_one_id = $2
+                    THEN conversation.participant_two_id ELSE conversation.participant_one_id END)
+              OR (blocked_user_id = $2 AND user_id = CASE
+                    WHEN conversation.participant_one_id = $2
+                    THEN conversation.participant_two_id ELSE conversation.participant_one_id END)
+         )
        )`,
     [conversationId, userId],
   );
-  const conversation = rows[0];
-  if (!conversation) return null;
-  if (
-    conversation.kind === "direct" &&
-    await hasBlockedPair(pool, userId, conversation.other_user_id)
-  ) {
-    return null;
-  }
-  return conversation;
+  return rows[0] ?? null;
 };
 
 export const listChatConversations = async (req, res) => {
@@ -296,13 +289,20 @@ export const createDirectConversation = async (req, res) => {
   try {
     const pool = getPool();
     const { rows: targetRows } = await pool.query(
-      "SELECT id, status FROM users WHERE id = $1",
-      [targetId],
+      `SELECT id, status,
+              EXISTS (
+                SELECT 1 FROM chat_blocks
+                WHERE (user_id = $2 AND blocked_user_id = users.id)
+                   OR (user_id = users.id AND blocked_user_id = $2)
+              ) AS blocked
+       FROM users
+       WHERE id = $1`,
+      [targetId, req.user.id],
     );
     if (!targetRows[0] || targetRows[0].status === "suspended") {
       return res.status(404).json({ message: "That member is not available." });
     }
-    if (await hasBlockedPair(pool, req.user.id, targetId)) {
+    if (targetRows[0].blocked) {
       return res.status(403).json({ message: "This conversation is unavailable because one member has blocked the other." });
     }
 
@@ -331,6 +331,10 @@ export const createDirectConversation = async (req, res) => {
 };
 
 export const getChatMessages = async (req, res) => {
+  const afterMessageId = typeof req.query.after === "string" ? req.query.after : null;
+  if (afterMessageId && afterMessageId.length > 200) {
+    return res.status(400).json({ message: "The message cursor is invalid." });
+  }
   try {
     const pool = getPool();
     const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id);
@@ -338,68 +342,101 @@ export const getChatMessages = async (req, res) => {
       return res.status(404).json({ message: "Conversation not found." });
     }
 
-    const { rows } = await pool.query(
-      `SELECT message.id, message.body, message.created_at, message.sender_id,
-              message.parent_message_id, sender.name AS sender_name,
-              parent.body AS parent_body,
-              parent_sender.name AS parent_sender_name,
-              EXISTS (
-                SELECT 1 FROM chat_pinned_messages AS pin
-                WHERE pin.message_id = message.id
-              ) AS pinned,
-              COALESCE((
-                SELECT json_agg(json_build_object(
-                  'emoji', reaction_totals.emoji,
-                  'count', reaction_totals.reaction_count,
-                  'reactedByMe', reaction_totals.reacted_by_me
-                ))
-                FROM (
-                  SELECT emoji, COUNT(*)::int AS reaction_count,
-                         bool_or(user_id = $2) AS reacted_by_me
-                  FROM chat_message_reactions
-                  WHERE message_id = message.id
-                  GROUP BY emoji
-                ) AS reaction_totals
-              ), '[]'::json) AS reactions
-       FROM chat_messages AS message
-       JOIN users AS sender ON sender.id = message.sender_id
-       LEFT JOIN chat_messages AS parent
-         ON parent.id = message.parent_message_id AND parent.status = 'visible'
-       LEFT JOIN users AS parent_sender ON parent_sender.id = parent.sender_id
-       WHERE message.conversation_id = $1
-         AND message.status = 'visible'
-         AND (message.sender_id = $2 OR NOT EXISTS (
-           SELECT 1 FROM chat_blocks
-           WHERE user_id = $2 AND blocked_user_id = message.sender_id
-         ))
-       ORDER BY message.created_at DESC, message.id DESC
-       LIMIT $3`,
-      [conversation.id, req.user.id, messageLimit],
-    );
-    const messages = rows.reverse();
-    const { rows: pinnedRows } = await pool.query(
-      `SELECT message.id, message.body, message.sender_id, sender.name AS sender_name
-       FROM chat_pinned_messages AS pin
-       JOIN chat_messages AS message ON message.id = pin.message_id
-       JOIN users AS sender ON sender.id = message.sender_id
-       WHERE pin.conversation_id = $1 AND message.status = 'visible'`,
-      [conversation.id],
-    );
-    const latestMessageId = messages.at(-1)?.id;
-    if (latestMessageId) {
-      await pool.query(
-        `INSERT INTO chat_conversation_reads (conversation_id, user_id, last_read_at)
-         SELECT $1, $2, created_at
+    const messageOrder = afterMessageId
+      ? "message.created_at ASC, message.id ASC"
+      : "message.created_at DESC, message.id DESC";
+    const { rows: [result] } = await pool.query(
+      `WITH cursor AS (
+         SELECT created_at, id
          FROM chat_messages
-         WHERE id = $3
+         WHERE conversation_id = $1 AND id = $4
+       ),
+       selected_messages AS (
+         SELECT message.id, message.body, message.created_at, message.sender_id,
+                message.parent_message_id, sender.name AS sender_name,
+                parent.body AS parent_body,
+                parent_sender.name AS parent_sender_name,
+                EXISTS (
+                  SELECT 1 FROM chat_pinned_messages AS pin
+                  WHERE pin.message_id = message.id
+                ) AS pinned,
+                COALESCE((
+                  SELECT json_agg(json_build_object(
+                    'emoji', reaction_totals.emoji,
+                    'count', reaction_totals.reaction_count,
+                    'reactedByMe', reaction_totals.reacted_by_me
+                  ))
+                  FROM (
+                    SELECT emoji, COUNT(*)::int AS reaction_count,
+                           bool_or(user_id = $2) AS reacted_by_me
+                    FROM chat_message_reactions
+                    WHERE message_id = message.id
+                    GROUP BY emoji
+                  ) AS reaction_totals
+                ), '[]'::json) AS reactions
+         FROM chat_messages AS message
+         JOIN users AS sender ON sender.id = message.sender_id
+         LEFT JOIN chat_messages AS parent
+           ON parent.id = message.parent_message_id AND parent.status = 'visible'
+         LEFT JOIN users AS parent_sender ON parent_sender.id = parent.sender_id
+         WHERE message.conversation_id = $1
+           AND message.status = 'visible'
+           AND (
+             $4::text IS NULL
+             OR NOT EXISTS (SELECT 1 FROM cursor)
+             OR (message.created_at, message.id) > (SELECT created_at, id FROM cursor)
+           )
+           AND (message.sender_id = $2 OR NOT EXISTS (
+             SELECT 1 FROM chat_blocks
+             WHERE user_id = $2 AND blocked_user_id = message.sender_id
+           ))
+         ORDER BY ${messageOrder}
+         LIMIT $3
+       ),
+       latest_selected_message AS (
+         SELECT id, created_at
+         FROM selected_messages
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1
+       ),
+       mark_read AS (
+         INSERT INTO chat_conversation_reads (conversation_id, user_id, last_read_at)
+         SELECT $1, $2, created_at FROM latest_selected_message
          ON CONFLICT (conversation_id, user_id)
          DO UPDATE SET last_read_at = GREATEST(
            chat_conversation_reads.last_read_at, EXCLUDED.last_read_at
-         )`,
-        [conversation.id, req.user.id, latestMessageId],
-      );
-    }
-    return res.status(200).json({ messages, pinnedMessage: pinnedRows[0] ?? null });
+         )
+       )
+       SELECT COALESCE((
+                SELECT json_agg(to_jsonb(message) ORDER BY message.created_at, message.id)
+                FROM selected_messages AS message
+              ), '[]'::json) AS messages,
+              (
+                SELECT json_build_object(
+                  'id', message.id,
+                  'body', message.body,
+                  'sender_id', message.sender_id,
+                  'sender_name', sender.name
+                )
+                FROM chat_pinned_messages AS pin
+                JOIN chat_messages AS message ON message.id = pin.message_id
+                JOIN users AS sender ON sender.id = message.sender_id
+                WHERE pin.conversation_id = $1 AND message.status = 'visible'
+              ) AS pinned_message,
+              (
+                SELECT id
+                FROM chat_messages
+                WHERE conversation_id = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+              ) AS latest_message_id`,
+      [conversation.id, req.user.id, messageLimit, afterMessageId],
+    );
+    return res.status(200).json({
+      messages: result.messages,
+      pinnedMessage: result.pinned_message,
+      latestMessageId: result.latest_message_id,
+    });
   } catch (error) {
     console.error("Load chat messages failed:", error.message);
     return res.status(500).json({ message: "Unable to load messages right now." });
