@@ -248,6 +248,22 @@ if (!enabled) {
     const conversationList = await call("/api/chat/conversations", { cookie: requesterCookie });
     assert.equal(conversationList.response.status, 200, JSON.stringify(conversationList.data));
     assert.ok(conversationList.data.conversations.some((item) => item.id === "community"));
+    const defaultChatPreferences = await call("/api/chat/preferences", { cookie: requesterCookie });
+    assert.equal(defaultChatPreferences.data.theme, "rose");
+    const updatedChatTheme = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { theme: "ocean" },
+    });
+    assert.equal(updatedChatTheme.response.status, 200, JSON.stringify(updatedChatTheme.data));
+    const persistedChatTheme = await call("/api/chat/preferences", { cookie: requesterCookie });
+    assert.equal(persistedChatTheme.data.theme, "ocean");
+    const invalidChatTheme = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { theme: "wallpaper-url" },
+    });
+    assert.equal(invalidChatTheme.response.status, 400);
     const memberSearch = await call("/api/chat/users?q=Local%20Donor", { cookie: requesterCookie });
     assert.equal(memberSearch.response.status, 200, JSON.stringify(memberSearch.data));
     assert.equal(memberSearch.data.users[0].id, donorId);
@@ -259,6 +275,45 @@ if (!enabled) {
       body: { userId: donorId },
     });
     assert.equal(direct.response.status, 200, JSON.stringify(direct.data));
+    const unsupportedAttachment = new FormData();
+    unsupportedAttachment.set("body", "Invalid attachment test");
+    unsupportedAttachment.set(
+      "attachment",
+      new Blob(["not an image"], { type: "text/plain" }),
+      "notes.txt",
+    );
+    const unsupportedAttachmentResponse = await fetch(
+      `${baseUrl}/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          cookie: requesterCookie,
+          origin: "http://localhost:3001",
+        },
+        body: unsupportedAttachment,
+      },
+    );
+    assert.equal(unsupportedAttachmentResponse.status, 415);
+
+    const voiceNote = new FormData();
+    voiceNote.set("body", "Voice note MIME type check");
+    voiceNote.set(
+      "attachment",
+      new Blob(["voice note"], { type: "audio/webm;codecs=opus" }),
+      "voice-note.webm",
+    );
+    const voiceNoteResponse = await fetch(
+      `${baseUrl}/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          cookie: requesterCookie,
+          origin: "http://localhost:3001",
+        },
+        body: voiceNote,
+      },
+    );
+    assert.equal(voiceNoteResponse.status, 503);
 
     const liveResponse = await fetch(
       `${baseUrl}/api/chat/events?conversationId=${encodeURIComponent(direct.data.conversationId)}`,

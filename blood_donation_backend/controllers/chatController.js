@@ -1,8 +1,16 @@
 import { getPool } from "../config/db.js";
 import { subscribeToChatEvents } from "../services/chatEvents.js";
+import {
+  ChatAttachmentValidationError,
+  ChatMediaConfigurationError,
+  getChatAttachmentUrl,
+  removeChatAttachment,
+  storeChatAttachment,
+} from "../services/chatMedia.js";
 
 const messageLimit = 100;
 const allowedReactions = new Set(["❤️", "👍", "🙏", "🎉", "😊"]);
+const allowedChatThemes = new Set(["rose", "ocean", "meadow", "lavender", "sunset"]);
 
 const findConversationForUser = async (pool, conversationId, userId) => {
   const { rows } = await pool.query(
@@ -43,7 +51,12 @@ export const listChatConversations = async (req, res) => {
     const { rows } = await getPool().query(
       `SELECT conversation.id, conversation.kind, conversation.name, conversation.topic,
               other.id AS other_user_id, other.name AS other_user_name,
-              latest.body AS last_message, latest.created_at AS last_message_at,
+              CASE
+                WHEN latest.attachment_type = 'image' THEN '📷 Image'
+                WHEN latest.attachment_type = 'audio' THEN '🎤 Voice note'
+                ELSE latest.body
+              END AS last_message,
+              latest.created_at AS last_message_at,
               COALESCE(preferences.muted, false) AS muted,
               (SELECT COUNT(*)::int
                FROM chat_messages AS unread
@@ -69,7 +82,7 @@ export const listChatConversations = async (req, res) => {
        LEFT JOIN chat_conversation_preferences AS preferences
          ON preferences.conversation_id = conversation.id AND preferences.user_id = $1
        LEFT JOIN LATERAL (
-         SELECT body, created_at
+         SELECT body, attachment_type, created_at
          FROM chat_messages
          WHERE conversation_id = conversation.id AND status = 'visible'
          ORDER BY created_at DESC, id DESC
@@ -156,12 +169,16 @@ export const getChatPreferences = async (req, res) => {
          ), '[]'::json) AS conversations,
          COALESCE((
            SELECT show_online FROM chat_user_preferences WHERE user_id = $1
-         ), true) AS show_online`,
+         ), true) AS show_online,
+         COALESCE((
+           SELECT theme FROM chat_user_preferences WHERE user_id = $1
+         ), 'rose') AS theme`,
       [req.user.id],
     );
     return res.status(200).json({
       conversations: rows[0].conversations,
       showOnline: rows[0].show_online,
+      theme: rows[0].theme,
     });
   } catch (error) {
     console.error("Load chat preferences failed:", error.message);
@@ -170,12 +187,13 @@ export const getChatPreferences = async (req, res) => {
 };
 
 export const updateChatPreferences = async (req, res) => {
-  const { conversationId, muted, showOnline } = req.body ?? {};
+  const { conversationId, muted, showOnline, theme } = req.body ?? {};
   if (
     (conversationId !== undefined &&
       (typeof conversationId !== "string" || typeof muted !== "boolean")) ||
     (showOnline !== undefined && typeof showOnline !== "boolean") ||
-    (conversationId === undefined && showOnline === undefined)
+    (theme !== undefined && (typeof theme !== "string" || !allowedChatThemes.has(theme))) ||
+    (conversationId === undefined && showOnline === undefined && theme === undefined)
   ) {
     return res.status(400).json({ message: "Choose a valid chat notification or presence preference." });
   }
@@ -191,13 +209,15 @@ export const updateChatPreferences = async (req, res) => {
         [conversation.id, req.user.id, muted],
       );
     }
-    if (showOnline !== undefined) {
+    if (showOnline !== undefined || theme !== undefined) {
       await pool.query(
-        `INSERT INTO chat_user_preferences (user_id, show_online)
-         VALUES ($1, $2)
+        `INSERT INTO chat_user_preferences (user_id, show_online, theme)
+         VALUES ($1, COALESCE($2, true), COALESCE($3, 'rose'))
          ON CONFLICT (user_id) DO UPDATE
-         SET show_online = EXCLUDED.show_online, updated_at = NOW()`,
-        [req.user.id, showOnline],
+         SET show_online = COALESCE($2, chat_user_preferences.show_online),
+             theme = COALESCE($3, chat_user_preferences.theme),
+             updated_at = NOW()`,
+        [req.user.id, showOnline ?? null, theme ?? null],
       );
     }
     return res.status(200).json({ message: "Chat preferences updated." });
@@ -354,6 +374,7 @@ export const getChatMessages = async (req, res) => {
        selected_messages AS (
          SELECT message.id, message.body, message.created_at, message.sender_id,
                 message.parent_message_id, sender.name AS sender_name,
+                message.attachment_type, message.attachment_mime, message.attachment_size,
                 parent.body AS parent_body,
                 parent_sender.name AS parent_sender_name,
                 EXISTS (
@@ -443,14 +464,40 @@ export const getChatMessages = async (req, res) => {
   }
 };
 
+export const getChatMedia = async (req, res) => {
+  try {
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `SELECT conversation_id, attachment_key, attachment_mime
+       FROM chat_messages
+       WHERE id = $1 AND status = 'visible' AND attachment_key IS NOT NULL`,
+      [req.params.messageId],
+    );
+    const message = rows[0];
+    if (!message || !await findConversationForUser(pool, message.conversation_id, req.user.id)) {
+      return res.status(404).json({ message: "That attachment is not available." });
+    }
+    const url = await getChatAttachmentUrl(message.attachment_key, message.attachment_mime);
+    res.set("Cache-Control", "private, no-store");
+    return res.redirect(302, url);
+  } catch (error) {
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    console.error("Load chat attachment failed:", error.message);
+    return res.status(500).json({ message: "Unable to load that attachment right now." });
+  }
+};
+
 export const sendChatMessage = async (req, res) => {
   const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
   const parentMessageId = typeof req.body?.parentMessageId === "string"
     ? req.body.parentMessageId.trim()
     : null;
-  if (!body || body.length > 2000) {
-    return res.status(400).json({ message: "Messages must contain between 1 and 2,000 characters." });
+  if ((!body && !req.file) || body.length > 2000) {
+    return res.status(400).json({ message: "Send a message with up to 2,000 characters or attach an image or voice note." });
   }
+  let storedAttachment;
   try {
     const pool = getPool();
     const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id);
@@ -467,24 +514,66 @@ export const sendChatMessage = async (req, res) => {
         return res.status(404).json({ message: "The message you are replying to is not available." });
       }
     }
+    const { rows: rateLimitRows } = await pool.query(
+      `SELECT COUNT(*)::int AS message_count
+       FROM chat_messages
+       WHERE sender_id = $1
+         AND status = 'visible'
+         AND created_at > NOW() - INTERVAL '1 minute'`,
+      [req.user.id],
+    );
+    if (rateLimitRows[0].message_count >= 30) {
+      return res.status(429).json({ message: "You’ve sent several messages recently. Please wait a moment before sending more." });
+    }
+    if (req.file) {
+      storedAttachment = await storeChatAttachment(req.file, conversation.id);
+    }
     const { rows } = await pool.query(
       `WITH sent AS (
-         INSERT INTO chat_messages (conversation_id, sender_id, body, parent_message_id)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id, conversation_id, body, created_at, sender_id, parent_message_id
+         INSERT INTO chat_messages (
+           conversation_id, sender_id, body, parent_message_id,
+           attachment_key, attachment_type, attachment_mime, attachment_size
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id, conversation_id, body, created_at, sender_id, parent_message_id,
+                   attachment_type, attachment_mime, attachment_size
        )
        SELECT sent.id, sent.body, sent.created_at, sent.sender_id,
-              sent.parent_message_id,
+              sent.parent_message_id, sent.attachment_type,
+              sent.attachment_mime, sent.attachment_size,
               sender.name AS sender_name,
               pg_notify('chat_messages', sent.conversation_id) AS notified
        FROM sent
        JOIN users AS sender ON sender.id = sent.sender_id`,
-      [conversation.id, req.user.id, body, parentMessageId],
+      [
+        conversation.id,
+        req.user.id,
+        body,
+        parentMessageId || null,
+        storedAttachment?.key ?? null,
+        storedAttachment?.type ?? null,
+        storedAttachment?.mimeType ?? null,
+        storedAttachment?.size ?? null,
+      ],
     );
+    if (!rows[0]) throw new Error("Chat message insert did not return a saved message.");
     return res.status(201).json({
       message: rows[0],
     });
   } catch (error) {
+    if (storedAttachment) {
+      try {
+        await removeChatAttachment(storedAttachment.key);
+      } catch (cleanupError) {
+        console.error("Clean up unsaved chat attachment failed:", cleanupError.message);
+      }
+    }
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    if (error instanceof ChatAttachmentValidationError) {
+      return res.status(400).json({ message: error.message });
+    }
     console.error("Send chat message failed:", error.message);
     return res.status(500).json({ message: "Unable to send your message right now." });
   }

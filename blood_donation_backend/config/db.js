@@ -187,13 +187,61 @@ export const connectDB = async () => {
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
           conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
           sender_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 2000),
+          body TEXT NOT NULL DEFAULT '',
           parent_message_id TEXT REFERENCES chat_messages(id) ON DELETE SET NULL,
+          attachment_key TEXT,
+          attachment_type TEXT,
+          attachment_mime TEXT,
+          attachment_size INTEGER,
           status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS parent_message_id TEXT
           REFERENCES chat_messages(id) ON DELETE SET NULL;
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_key TEXT;
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_type TEXT;
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_mime TEXT;
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_size INTEGER;
+
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_messages'::regclass
+              AND conname = 'chat_messages_body_check'
+          ) THEN
+            ALTER TABLE chat_messages DROP CONSTRAINT chat_messages_body_check;
+          END IF;
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_messages'::regclass
+              AND conname = 'chat_messages_body_or_attachment_check'
+          ) THEN
+            ALTER TABLE chat_messages
+              ADD CONSTRAINT chat_messages_body_or_attachment_check
+              CHECK (
+                length(body) BETWEEN 0 AND 2000
+                AND (length(body) > 0 OR attachment_key IS NOT NULL)
+              );
+          END IF;
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_messages'::regclass
+              AND conname = 'chat_messages_attachment_metadata_check'
+          ) THEN
+            ALTER TABLE chat_messages
+              ADD CONSTRAINT chat_messages_attachment_metadata_check
+              CHECK (
+                (attachment_key IS NULL AND attachment_type IS NULL
+                  AND attachment_mime IS NULL AND attachment_size IS NULL)
+                OR
+                (attachment_key IS NOT NULL
+                  AND attachment_type IN ('image', 'audio')
+                  AND attachment_mime IS NOT NULL
+                  AND attachment_size BETWEEN 1 AND 3145728)
+              );
+          END IF;
+        END $$;
 
         CREATE TABLE IF NOT EXISTS chat_message_reactions (
           message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
@@ -220,8 +268,13 @@ export const connectDB = async () => {
         CREATE TABLE IF NOT EXISTS chat_user_preferences (
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
           show_online BOOLEAN NOT NULL DEFAULT true,
+          theme TEXT NOT NULL DEFAULT 'rose'
+            CHECK (theme IN ('rose', 'ocean', 'meadow', 'lavender', 'sunset')),
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE chat_user_preferences
+          ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'rose'
+          CHECK (theme IN ('rose', 'ocean', 'meadow', 'lavender', 'sunset'));
 
         CREATE TABLE IF NOT EXISTS chat_presence (
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -262,6 +315,9 @@ export const connectDB = async () => {
           WHERE kind = 'direct';
         CREATE INDEX IF NOT EXISTS chat_messages_conversation_created_idx
           ON chat_messages (conversation_id, created_at DESC, id DESC)
+          WHERE status = 'visible';
+        CREATE INDEX IF NOT EXISTS chat_messages_sender_created_idx
+          ON chat_messages (sender_id, created_at DESC)
           WHERE status = 'visible';
         CREATE INDEX IF NOT EXISTS chat_conversations_participant_one_idx
           ON chat_conversations (participant_one_id, created_at DESC)

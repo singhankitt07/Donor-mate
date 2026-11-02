@@ -2,6 +2,7 @@ import express from "express";
 import {
   blockChatUser,
   createDirectConversation,
+  getChatMedia,
   getChatMessages,
   getChatPreferences,
   listBlockedChatUsers,
@@ -18,6 +19,7 @@ import {
   unblockChatUser,
 } from "../controllers/chatController.js";
 import { requireAuth } from "../middleware/authenticate.js";
+import { parseChatAttachment } from "../services/chatMedia.js";
 
 const router = express.Router();
 
@@ -35,7 +37,12 @@ router.delete("/blocks/:userId", unblockChatUser);
 router.get("/conversations", listChatConversations);
 router.post("/conversations", createDirectConversation);
 router.get("/conversations/:conversationId/messages", getChatMessages);
-router.post("/conversations/:conversationId/messages", sendChatMessage);
+router.post(
+  "/conversations/:conversationId/messages",
+  parseChatAttachment,
+  sendChatMessage,
+);
+router.get("/messages/:messageId/media", getChatMedia);
 router.post("/messages/:messageId/reactions", toggleChatReaction);
 router.post("/messages/:messageId/report", reportChatMessage);
 

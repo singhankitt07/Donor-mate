@@ -27,7 +27,7 @@ async function proxyRequest(request: NextRequest, context: RouteContext) {
       redirect: "manual",
     });
     const responseHeaders = new Headers();
-    for (const name of ["content-type", "set-cookie", "cache-control", "vary"]) {
+    for (const name of ["content-type", "set-cookie", "cache-control", "vary", "location"]) {
       const value = upstream.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }

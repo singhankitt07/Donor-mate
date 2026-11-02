@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ApiError,
@@ -30,6 +30,9 @@ type ChatMessage = {
   parent_message_id?: string | null;
   parent_body?: string | null;
   parent_sender_name?: string | null;
+  attachment_type?: "image" | "audio" | null;
+  attachment_mime?: string | null;
+  attachment_size?: number | null;
   pinned?: boolean;
   delivery?: "sending";
   localConversationId?: string;
@@ -58,6 +61,16 @@ type ChatPresence = {
   typingMembers: string[];
   otherOnline: boolean;
 };
+type ChatTheme = "rose" | "ocean" | "meadow" | "lavender" | "sunset";
+
+const chatThemes: { id: ChatTheme; label: string }[] = [
+  { id: "rose", label: "Rose" },
+  { id: "ocean", label: "Ocean" },
+  { id: "meadow", label: "Meadow" },
+  { id: "lavender", label: "Lavender" },
+  { id: "sunset", label: "Sunset" },
+];
+const maxAttachmentBytes = 3 * 1024 * 1024;
 
 const messageEmojis = ["😀", "😂", "🥰", "🙏", "❤️", "👍", "🎉", "🩸", "✨", "🤗"];
 const quickReactions = ["❤️", "👍", "🙏", "🎉", "😊"];
@@ -78,6 +91,11 @@ export default function ChatPage() {
   const [pinnedMessage, setPinnedMessage] = useState<Pick<ChatMessage, "id" | "body" | "sender_name"> | null>(null);
   const [presence, setPresence] = useState<ChatPresence>({ onlineCount: 0, typingMembers: [], otherOnline: false });
   const [showOnline, setShowOnline] = useState(true);
+  const [chatTheme, setChatTheme] = useState<ChatTheme>("rose");
+  const [selectedAttachment, setSelectedAttachment] = useState<File | null>(null);
+  const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState("");
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | "unsupported">("default");
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [reportDetails, setReportDetails] = useState("");
@@ -88,6 +106,12 @@ export default function ChatPage() {
   const [showConversationList, setShowConversationList] = useState(true);
   const bottomRef = useRef<HTMLDivElement>(null);
   const messageInputRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
+  const recordingStopTimerRef = useRef<number | null>(null);
   const activeConversationIdRef = useRef("");
   const typingRef = useRef(false);
   const typingTimeoutRef = useRef<number | null>(null);
@@ -116,8 +140,9 @@ export default function ChatPage() {
   }
 
   async function loadChatPreferences() {
-    const result = await apiRequest<{ showOnline: boolean }>("/api/chat/preferences");
+    const result = await apiRequest<{ showOnline: boolean; theme: ChatTheme }>("/api/chat/preferences");
     setShowOnline(result.showOnline);
+    setChatTheme(result.theme);
   }
 
   useEffect(() => {
@@ -151,6 +176,23 @@ export default function ChatPage() {
     updateNotificationPermission();
     window.addEventListener("focus", updateNotificationPermission);
     return () => window.removeEventListener("focus", updateNotificationPermission);
+  }, []);
+
+  useEffect(() => {
+    if (!selectedAttachment || !selectedAttachment.type.startsWith("image/")) {
+      setAttachmentPreviewUrl("");
+      return;
+    }
+    const previewUrl = URL.createObjectURL(selectedAttachment);
+    setAttachmentPreviewUrl(previewUrl);
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [selectedAttachment]);
+
+  useEffect(() => () => {
+    if (recordingTimerRef.current !== null) window.clearInterval(recordingTimerRef.current);
+    if (recordingStopTimerRef.current !== null) window.clearTimeout(recordingStopTimerRef.current);
+    if (mediaRecorderRef.current?.state === "recording") mediaRecorderRef.current.stop();
+    recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
   }, []);
 
   useEffect(() => {
@@ -206,7 +248,8 @@ export default function ChatPage() {
             if (incoming) {
               try {
                 new Notification(incoming.sender_name, {
-                  body: incoming.body.slice(0, 140),
+                  body: incoming.body.slice(0, 140) ||
+                    (incoming.attachment_type === "image" ? "Shared an image" : "Sent a voice note"),
                   tag: `donor-mate-${incoming.id}`,
                 });
               } catch (reason) {
@@ -349,6 +392,99 @@ export default function ChatPage() {
     }
   }
 
+  async function updateChatTheme(nextTheme: ChatTheme) {
+    if (nextTheme === chatTheme) return;
+    const previousTheme = chatTheme;
+    setChatTheme(nextTheme);
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ theme: nextTheme }),
+      });
+    } catch (reason) {
+      setChatTheme(previousTheme);
+      setError(reason instanceof Error ? reason.message : "Chat appearance could not be saved.");
+    }
+  }
+
+  function chooseImage(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      setError("Choose a JPEG, PNG, or WebP image.");
+      return;
+    }
+    if (file.size > maxAttachmentBytes) {
+      setError("Images must be 3 MB or smaller.");
+      return;
+    }
+    setError("");
+    setSelectedAttachment(file);
+  }
+
+  async function toggleVoiceRecording() {
+    if (mediaRecorderRef.current?.state === "recording") {
+      mediaRecorderRef.current.stop();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError("Voice recording is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordingStreamRef.current = stream;
+      const supportedTypes = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+      const mimeType = supportedTypes.find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      recordingChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) recordingChunksRef.current.push(event.data);
+      };
+      recorder.onstop = () => {
+        if (recordingTimerRef.current !== null) window.clearInterval(recordingTimerRef.current);
+        if (recordingStopTimerRef.current !== null) window.clearTimeout(recordingStopTimerRef.current);
+        recordingTimerRef.current = null;
+        recordingStopTimerRef.current = null;
+        recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+        recordingStreamRef.current = null;
+        setRecordingVoice(false);
+        const recording = new Blob(recordingChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (!recording.size) {
+          setError("No audio was recorded. Please check your microphone and try again.");
+          return;
+        }
+        if (recording.size > maxAttachmentBytes) {
+          setError("Voice notes must be 3 MB or smaller. Try a shorter recording.");
+          return;
+        }
+        const extension = recording.type.includes("mp4") ? "m4a" : "webm";
+        setError("");
+        setSelectedAttachment(new File([recording], `voice-note.${extension}`, {
+          type: recording.type,
+        }));
+      };
+      recorder.start(250);
+      setSelectedAttachment(null);
+      setRecordingSeconds(0);
+      setRecordingVoice(true);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((seconds) => Math.min(seconds + 1, 60));
+      }, 1000);
+      recordingStopTimerRef.current = window.setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, 60_000);
+    } catch (reason) {
+      setError(reason instanceof Error
+        ? `Microphone access failed: ${reason.message}`
+        : "Microphone access failed. Allow microphone access and try again.");
+    }
+  }
+
   async function enableBrowserNotifications() {
     if (!("Notification" in window)) {
       setNotificationPermission("unsupported");
@@ -453,7 +589,8 @@ export default function ChatPage() {
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const body = messageBody.trim();
-    if (!activeId || !body || sending) return;
+    const attachment = selectedAttachment;
+    if (!activeId || (!body && !attachment) || sending) return;
     const conversationId = activeId;
     const replyingTo = replyTarget;
     const temporaryId = `sending-${Date.now()}`;
@@ -464,6 +601,9 @@ export default function ChatPage() {
       sender_id: user?._id ?? "",
       sender_name: user?.name ?? "You",
       reactions: [],
+      attachment_type: attachment
+        ? attachment.type.startsWith("image/") ? "image" : "audio"
+        : null,
       parent_message_id: replyingTo?.id ?? null,
       parent_body: replyingTo?.body ?? null,
       parent_sender_name: replyingTo?.sender_name ?? null,
@@ -473,6 +613,7 @@ export default function ChatPage() {
     setError("");
     setSending(true);
     setMessageBody("");
+    setSelectedAttachment(null);
     setReplyTarget(null);
     if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = null;
@@ -483,7 +624,15 @@ export default function ChatPage() {
         `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
         {
           method: "POST",
-          body: JSON.stringify({ body, parentMessageId: replyingTo?.id }),
+          body: attachment
+            ? (() => {
+              const form = new FormData();
+              form.set("body", body);
+              if (replyingTo) form.set("parentMessageId", replyingTo.id);
+              form.set("attachment", attachment);
+              return form;
+            })()
+            : JSON.stringify({ body, parentMessageId: replyingTo?.id }),
         },
       );
       setMessages((current) => {
@@ -505,6 +654,7 @@ export default function ChatPage() {
     } catch (reason) {
       setMessages((current) => current.filter((message) => message.id !== temporaryId));
       setMessageBody((current) => current || body);
+      setSelectedAttachment((current) => current || attachment);
       setError(reason instanceof Error ? reason.message : "Your message could not be sent.");
     } finally {
       setSending(false);
@@ -608,7 +758,7 @@ export default function ChatPage() {
   }
 
   return (
-    <section className="content-page chat-page">
+    <section className={`content-page chat-page chat-theme-${chatTheme}`}>
       <div className="page-heading">
         <p className="eyebrow">Donor Mate · Community</p>
         <h1>Talk, support, connect.</h1>
@@ -647,6 +797,22 @@ export default function ChatPage() {
             ))}
           </div>
           <div className="chat-settings">
+            <fieldset className="chat-theme-settings">
+              <legend>Chat appearance</legend>
+              <div className="chat-theme-picker" role="group" aria-label="Choose chat colors">
+                {chatThemes.map((option) => (
+                  <button
+                    className={`chat-theme-choice chat-theme-choice-${option.id}`}
+                    key={option.id}
+                    type="button"
+                    aria-pressed={chatTheme === option.id}
+                    onClick={() => void updateChatTheme(option.id)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </fieldset>
             <label>
               <input
                 type="checkbox"
@@ -833,7 +999,37 @@ export default function ChatPage() {
                         <span>{message.parent_body}</span>
                       </blockquote>
                     )}
-                    <p>{message.body}</p>
+                    {message.body && <p>{message.body}</p>}
+                    {message.attachment_type === "image" && !message.delivery && (
+                      <a
+                        className="chat-image-link"
+                        href={`/api/chat/messages/${encodeURIComponent(message.id)}/media`}
+                        target="_blank"
+                        rel="noreferrer"
+                        aria-label={`Open image shared by ${message.sender_name}`}
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={`/api/chat/messages/${encodeURIComponent(message.id)}/media`}
+                          alt={`Image shared by ${message.sender_name}`}
+                          loading="lazy"
+                        />
+                      </a>
+                    )}
+                    {message.attachment_type === "audio" && !message.delivery && (
+                      <audio
+                        className="chat-audio-message"
+                        controls
+                        preload="metadata"
+                        src={`/api/chat/messages/${encodeURIComponent(message.id)}/media`}
+                        aria-label={`Voice message from ${message.sender_name}`}
+                      />
+                    )}
+                    {message.delivery && message.attachment_type && (
+                      <small className="chat-message-delivery">
+                        Sending {message.attachment_type === "image" ? "image" : "voice note"}…
+                      </small>
+                    )}
                     <div className="chat-reactions" aria-label="React to message">
                       {quickReactions.map((emoji) => {
                         const reaction = message.reactions.find((item) => item.emoji === emoji);
@@ -915,7 +1111,62 @@ export default function ChatPage() {
                   <button type="button" onClick={() => setReplyTarget(null)}>Cancel reply</button>
                 </div>
               )}
+              {selectedAttachment && (
+                <div className="chat-attachment-preview" role="status">
+                  {attachmentPreviewUrl
+                    ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={attachmentPreviewUrl} alt="Selected image preview" />
+                    )
+                    : <span aria-hidden="true">♫</span>}
+                  <span>
+                    <b>{selectedAttachment.type.startsWith("image/") ? "Image ready" : "Voice note ready"}</b>
+                    <small>{(selectedAttachment.size / 1024).toFixed(0)} KB</small>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Remove attachment"
+                    onClick={() => setSelectedAttachment(null)}
+                  >
+                    Remove
+                  </button>
+                </div>
+              )}
               <form className="chat-compose" onSubmit={sendMessage}>
+                <div className="chat-compose-tools">
+                  <input
+                    ref={imageInputRef}
+                    className="visually-hidden"
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    aria-label="Choose an image"
+                    onChange={chooseImage}
+                  />
+                  <button
+                    className="chat-tool-button"
+                    type="button"
+                    aria-label="Attach an image"
+                    disabled={sending || recordingVoice}
+                    onClick={() => imageInputRef.current?.click()}
+                  >
+                    <span aria-hidden="true">▧</span> Image
+                  </button>
+                  <button
+                    className={`chat-tool-button ${recordingVoice ? "chat-tool-recording" : ""}`}
+                    type="button"
+                    aria-label={recordingVoice ? "Stop voice recording" : "Record a voice note"}
+                    disabled={sending}
+                    onClick={() => void toggleVoiceRecording()}
+                  >
+                    <span aria-hidden="true">{recordingVoice ? "■" : "●"}</span>
+                    {recordingVoice ? `Stop · ${recordingSeconds}s / 60s` : "Voice note"}
+                  </button>
+                </div>
+                {recordingVoice && (
+                  <p className="chat-recording-status" role="status">
+                    Recording voice note. Select Stop when finished; recordings stop at 60 seconds.
+                  </p>
+                )}
                 <div className="chat-emoji-picker" aria-label="Add an emoji">
                   {messageEmojis.map((emoji) => (
                     <button key={emoji} type="button" aria-label={`Add ${emoji}`} onClick={() => insertEmoji(emoji)}>
@@ -933,9 +1184,8 @@ export default function ChatPage() {
                   maxLength={2000}
                   rows={2}
                   placeholder="Write a message…"
-                  required
                 />
-                <button className="button button-primary" type="submit" disabled={sending || !messageBody.trim()}>
+                <button className="button button-primary" type="submit" disabled={sending || (!messageBody.trim() && !selectedAttachment)}>
                   {sending ? "Sending…" : "Send"}
                 </button>
                 <small>Enter to send · Shift + Enter for a new line. Keep personal and medical details private.</small>
