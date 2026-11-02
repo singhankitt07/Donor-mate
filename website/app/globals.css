@@ -288,12 +288,13 @@ h1, h2 { font-family: "Segoe UI", Arial, sans-serif; letter-spacing: -2px; }
 .chat-message-list { min-height: 320px; max-height: 520px; flex: 1; padding: 28px clamp(16px, 5vw, 54px); overflow-y: auto; background-color: var(--chat-wallpaper); background-image: radial-gradient(#d7dfd733 .8px, transparent .8px), linear-gradient(145deg, #ffffff45, transparent 65%); background-size: 18px 18px, auto; }
 .chat-message { width: fit-content; max-width: min(78%, 600px); margin: 0 0 13px; padding: 10px 13px; border: 1px solid #e5e9e5; border-radius: 15px 15px 15px 5px; background: #fff; box-shadow: 0 1px 2px #202a360d; }
 .chat-message-own { margin-left: auto; border-color: var(--chat-own-border); border-radius: 15px 15px 5px 15px; background: var(--chat-own-bubble); }
-.chat-message-meta { display: flex; align-items: baseline; gap: 9px; }
+.chat-message-meta { display: flex; align-items: baseline; gap: 6px; }
 .chat-message-meta b { font-size: 10px; }
 .chat-message-meta time { color: var(--muted); font-size: 9px; }
 .chat-message-delivery { color: var(--muted); font-size: 9px; }
-.chat-message-receipt { color: #78838b; font-size: 11px; font-weight: 700; letter-spacing: -3px; }
-.chat-message-receipt-seen { color: #16a06a; }
+.chat-message-receipt { margin-left: 1px; color: #85909a; font-size: 11px; font-weight: 700; letter-spacing: -3px; }
+.chat-message-receipt-delivered { color: #727d87; }
+.chat-message-receipt-read { color: #38a9ff; }
 .chat-message p { margin: 4px 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 12px; }
 .chat-image-link { max-width: min(360px, 100%); margin-top: 7px; display: block; overflow: hidden; border: 1px solid #ffffffb8; border-radius: 12px; background: #fff; }
 .chat-image-link img { max-width: 100%; max-height: 320px; display: block; object-fit: contain; }

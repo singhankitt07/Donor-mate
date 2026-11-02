@@ -36,6 +36,12 @@ type ChatMessage = {
   attachment_mime?: string | null;
   attachment_size?: number | null;
   sender_has_avatar?: boolean;
+  delivery_status?: "sent" | "delivered" | "read";
+  sent_at?: string;
+  delivered_at?: string | null;
+  read_at?: string | null;
+  recipient_count?: number;
+  delivered_count?: number;
   read_count?: number;
   pinned?: boolean;
   delivery?: "sending";
@@ -367,9 +373,13 @@ export default function ChatPage() {
     setReplyTarget(null);
     let active = true;
     let requestInProgress = false;
+    let refreshQueued = false;
     let lastMessageId: string | null = null;
     async function refreshMessages(forceFullRefresh = false) {
-      if (requestInProgress) return;
+      if (requestInProgress) {
+        refreshQueued ||= forceFullRefresh;
+        return;
+      }
       requestInProgress = true;
       try {
         const afterMessageId = lastMessageId && !forceFullRefresh
@@ -383,7 +393,6 @@ export default function ChatPage() {
           `/api/chat/conversations/${encodeURIComponent(activeId)}/messages${afterMessageId}`,
         );
         if (active) {
-          setLive(true);
           setPinnedMessage((current) =>
             current?.id === result.pinnedMessage?.id &&
             current?.body === result.pinnedMessage?.body &&
@@ -431,22 +440,85 @@ export default function ChatPage() {
         }
       } finally {
         requestInProgress = false;
+        if (active && refreshQueued) {
+          refreshQueued = false;
+          void refreshMessages(true);
+        }
       }
     }
 
     void refreshMessages();
+    const eventSource = new EventSource("/api/chat/events", { withCredentials: true });
+    eventSource.addEventListener("ready", () => {
+      if (!active) return;
+      setLive(true);
+      void refreshMessages(true);
+      void loadConversations().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+      });
+    });
+    eventSource.addEventListener("message", (event) => {
+      if (!active) return;
+      const { conversationId } = JSON.parse((event as MessageEvent<string>).data) as {
+        conversationId: string;
+      };
+      if (conversationId === activeId) void refreshMessages(true);
+      void loadConversations().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+      });
+    });
+    eventSource.onerror = () => {
+      if (active) setLive(false);
+    };
     const fallbackInterval = window.setInterval(() => {
       void refreshMessages();
-    }, 3000);
+    }, 15000);
     const fullRefreshInterval = window.setInterval(() => {
       void refreshMessages(true);
-    }, 15000);
+    }, 60000);
     return () => {
       active = false;
+      eventSource.close();
       window.clearInterval(fallbackInterval);
       window.clearInterval(fullRefreshInterval);
     };
   }, [activeId, user?._id]);
+
+  const readingMessageIdsRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!activeId || !user) return;
+    const messageList = document.querySelector(".chat-message-list");
+    if (!messageList || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      if (document.visibilityState !== "visible") return;
+      const messageIds = entries
+        .filter((entry) => entry.isIntersecting && entry.intersectionRatio >= 0.65)
+        .map((entry) => (entry.target as HTMLElement).dataset.messageId)
+        .filter((id): id is string =>
+          id !== undefined && !readingMessageIdsRef.current.has(id),
+        );
+      if (!messageIds.length) return;
+      messageIds.forEach((id) => readingMessageIdsRef.current.add(id));
+      void apiRequest<{ updatedCount: number }>("/api/chat/messages/receipts/read", {
+        method: "POST",
+        body: JSON.stringify({ messageIds }),
+      }).catch((reason: unknown) => {
+        messageIds.forEach((id) => readingMessageIdsRef.current.delete(id));
+        setError(reason instanceof Error ? reason.message : "Message read receipts could not be updated.");
+      });
+    }, { root: messageList, threshold: 0.65 });
+    for (const message of messages) {
+      if (
+        message.sender_id !== user._id &&
+        message.delivery_status !== "read" &&
+        !message.delivery
+      ) {
+        const element = document.getElementById(`chat-message-${message.id}`);
+        if (element) observer.observe(element);
+      }
+    }
+    return () => observer.disconnect();
+  }, [activeId, messages, user]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -1307,6 +1379,7 @@ export default function ChatPage() {
                     className={`chat-message ${message.sender_id === user._id ? "chat-message-own" : ""}`}
                     key={message.id}
                     id={`chat-message-${message.id}`}
+                    data-message-id={message.id}
                   >
                     <div className="chat-message-meta">
                       <b>{message.sender_id === user._id ? "You" : message.sender_name}</b>
@@ -1314,15 +1387,21 @@ export default function ChatPage() {
                       {message.delivery && <small className="chat-message-delivery">Sending…</small>}
                       {message.sender_id === user._id && !message.delivery && (
                         <span
-                          className={`chat-message-receipt ${message.read_count ? "chat-message-receipt-seen" : ""}`}
-                          aria-label={message.read_count
-                            ? `Seen by ${message.read_count} ${message.read_count === 1 ? "member" : "members"}`
-                            : "Sent"}
-                          title={message.read_count
-                            ? `Seen by ${message.read_count} ${message.read_count === 1 ? "member" : "members"}`
-                            : "Sent"}
+                          className={`chat-message-receipt chat-message-receipt-${message.delivery_status ?? "sent"}`}
+                          aria-label={message.delivery_status === "read"
+                            ? `Read by ${message.read_count ?? 0} of ${message.recipient_count ?? 0} members`
+                            : message.delivery_status === "delivered"
+                              ? `Delivered to ${message.delivered_count ?? 0} of ${message.recipient_count ?? 0} members`
+                              : "Sent"}
+                          title={message.delivery_status === "read"
+                            ? `Read by ${message.read_count ?? 0} of ${message.recipient_count ?? 0} members`
+                            : message.delivery_status === "delivered"
+                              ? `Delivered to ${message.delivered_count ?? 0} of ${message.recipient_count ?? 0} members`
+                              : "Sent"}
                         >
-                          {message.read_count ? "✓✓" : "✓"}
+                          {message.delivery_status === "sent" || !message.delivery_status
+                            ? "✓"
+                            : "✓✓"}
                         </span>
                       )}
                     </div>

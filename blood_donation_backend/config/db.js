@@ -194,7 +194,12 @@ export const connectDB = async () => {
           attachment_mime TEXT,
           attachment_size INTEGER,
           status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          delivery_status TEXT NOT NULL DEFAULT 'sent'
+            CHECK (delivery_status IN ('sent', 'delivered', 'read')),
+          sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          delivered_at TIMESTAMPTZ,
+          read_at TIMESTAMPTZ
         );
         ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS parent_message_id TEXT
           REFERENCES chat_messages(id) ON DELETE SET NULL;
@@ -202,9 +207,22 @@ export const connectDB = async () => {
         ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_type TEXT;
         ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_mime TEXT;
         ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS attachment_size INTEGER;
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'sent';
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS delivered_at TIMESTAMPTZ;
+        ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS read_at TIMESTAMPTZ;
 
         DO $$
         BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_messages'::regclass
+              AND conname = 'chat_messages_delivery_status_check'
+          ) THEN
+            ALTER TABLE chat_messages
+              ADD CONSTRAINT chat_messages_delivery_status_check
+              CHECK (delivery_status IN ('sent', 'delivered', 'read'));
+          END IF;
           IF EXISTS (
             SELECT 1 FROM pg_constraint
             WHERE conrelid = 'chat_messages'::regclass
@@ -271,6 +289,26 @@ export const connectDB = async () => {
           read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           PRIMARY KEY (message_id, user_id)
         );
+
+        CREATE TABLE IF NOT EXISTS chat_message_receipts (
+          message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          delivery_status TEXT NOT NULL DEFAULT 'sent'
+            CHECK (delivery_status IN ('sent', 'delivered', 'read')),
+          sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          delivered_at TIMESTAMPTZ,
+          read_at TIMESTAMPTZ,
+          PRIMARY KEY (message_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_live_connections (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          conversation_id TEXT REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          connected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '60 seconds'
+        );
+        ALTER TABLE chat_live_connections ALTER COLUMN conversation_id DROP NOT NULL;
 
         CREATE TABLE IF NOT EXISTS chat_profiles (
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -364,6 +402,10 @@ export const connectDB = async () => {
         CREATE INDEX IF NOT EXISTS chat_messages_sender_created_idx
           ON chat_messages (sender_id, created_at DESC)
           WHERE status = 'visible';
+        CREATE INDEX IF NOT EXISTS chat_message_receipts_user_status_idx
+          ON chat_message_receipts (user_id, delivery_status, message_id);
+        CREATE INDEX IF NOT EXISTS chat_live_connections_active_idx
+          ON chat_live_connections (user_id, conversation_id, expires_at);
         CREATE INDEX IF NOT EXISTS chat_statuses_user_expires_idx
           ON chat_statuses (user_id, expires_at DESC);
         CREATE INDEX IF NOT EXISTS chat_statuses_expires_idx

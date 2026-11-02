@@ -14,6 +14,7 @@ import {
   listChatStatuses,
   listBlockedChatUsers,
   listChatConversations,
+  markChatMessagesRead,
   searchChatMessages,
   reportChatMessage,
   reportChatUser,
@@ -61,6 +62,7 @@ router.post(
   parseChatAttachment,
   sendChatMessage,
 );
+router.post("/messages/receipts/read", markChatMessagesRead);
 router.get("/messages/:messageId/media", getChatMedia);
 router.delete("/messages/:messageId", deleteChatMessage);
 router.post("/messages/:messageId/reactions", toggleChatReaction);

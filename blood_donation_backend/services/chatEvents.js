@@ -14,6 +14,32 @@ export const subscribeToChatEvents = (callback) => {
   return () => events.off("message", callback);
 };
 
+export const subscribeToChatNotifications = async (callback, onError) => {
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) throw new Error("DATABASE_URL must be set to stream chat updates.");
+
+  const client = new Client({
+    connectionString,
+    ssl: { rejectUnauthorized: true },
+  });
+  let closed = false;
+  client.on("notification", (notification) => {
+    if (notification.channel === "chat_messages" && notification.payload) {
+      callback(notification.payload);
+    }
+  });
+  client.on("error", (error) => {
+    if (!closed) onError(error);
+  });
+
+  await client.connect();
+  await client.query("LISTEN chat_messages");
+  return async () => {
+    closed = true;
+    await client.end();
+  };
+};
+
 export const stopChatEventListener = async () => {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = undefined;

@@ -349,10 +349,9 @@ if (!enabled) {
     );
     assert.equal(voiceNoteResponse.status, 503);
 
-    const liveResponse = await fetch(
-      `${baseUrl}/api/chat/events?conversationId=${encodeURIComponent(direct.data.conversationId)}`,
-      { headers: { cookie: donorCookie } },
-    );
+    const liveResponse = await fetch(`${baseUrl}/api/chat/events`, {
+      headers: { cookie: donorCookie },
+    });
     assert.equal(liveResponse.status, 200);
     assert.match(liveResponse.headers.get("content-type") ?? "", /text\/event-stream/);
     const liveReader = liveResponse.body.getReader();
@@ -377,6 +376,9 @@ if (!enabled) {
       body: { body: "Hello from the private chat test." },
     });
     assert.equal(directMessage.response.status, 201, JSON.stringify(directMessage.data));
+    assert.equal(directMessage.data.message.delivery_status, "delivered");
+    assert.equal(directMessage.data.message.recipient_count, 1);
+    assert.equal(directMessage.data.message.delivered_count, 1);
     assert.match(await readLiveEvent(), /event: message/);
     await liveReader.cancel();
     assert.equal(directMessage.data.message.sender_name, "Local Patient");
@@ -464,11 +466,60 @@ if (!enabled) {
       `/api/chat/conversations/${direct.data.conversationId}/messages`,
       { cookie: requesterCookie },
     );
-    assert.equal(
-      requesterReceipt.data.messages.find((message) => message.id === directMessage.data.message.id).read_count,
-      1,
-      "the sender should see a read receipt after the recipient opens the conversation",
+    const unreadReceipt = requesterReceipt.data.messages.find(
+      (message) => message.id === directMessage.data.message.id,
     );
+    assert.equal(unreadReceipt.delivery_status, "delivered");
+    assert.equal(unreadReceipt.read_count, 0, "fetching a conversation alone must not mark every message read");
+    const markedDirectMessageRead = await call("/api/chat/messages/receipts/read", {
+      method: "POST",
+      cookie: donorCookie,
+      body: { messageIds: [directMessage.data.message.id] },
+    });
+    assert.equal(markedDirectMessageRead.response.status, 200);
+    const requesterReadReceipt = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    assert.equal(
+      requesterReadReceipt.data.messages.find((message) => message.id === directMessage.data.message.id).read_count,
+      1,
+      "the sender should see a read receipt after the recipient marks a visible message read",
+    );
+    assert.equal(
+      requesterReadReceipt.data.messages.find((message) => message.id === directMessage.data.message.id).delivery_status,
+      "read",
+    );
+
+    const offlineMessage = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { body: "This message waits until the recipient reconnects." },
+      },
+    );
+    assert.equal(offlineMessage.response.status, 201, JSON.stringify(offlineMessage.data));
+    assert.equal(offlineMessage.data.message.delivery_status, "sent");
+    const reconnectResponse = await fetch(`${baseUrl}/api/chat/events`, {
+      headers: { cookie: donorCookie },
+    });
+    assert.equal(reconnectResponse.status, 200);
+    const reconnectReader = reconnectResponse.body.getReader();
+    const reconnectDecoder = new TextDecoder();
+    let reconnectBuffer = "";
+    while (!reconnectBuffer.includes("\n\n")) {
+      const { done, value } = await reconnectReader.read();
+      assert.equal(done, false, "the receiver event stream should stay connected");
+      reconnectBuffer += reconnectDecoder.decode(value, { stream: true });
+    }
+    assert.match(reconnectBuffer, /event: ready/);
+    const deliveredAfterReconnect = await getPool().query(
+      "SELECT delivery_status FROM chat_messages WHERE id = $1",
+      [offlineMessage.data.message.id],
+    );
+    assert.equal(deliveredAfterReconnect.rows[0].delivery_status, "delivered");
+    await reconnectReader.cancel();
 
     const deletableMessage = await call(
       `/api/chat/conversations/${direct.data.conversationId}/messages`,
@@ -576,6 +627,50 @@ if (!enabled) {
       body: { body: "A community message for moderator review." },
     });
     assert.equal(communityMessage.response.status, 201, JSON.stringify(communityMessage.data));
+    assert.equal(communityMessage.data.message.delivery_status, "sent");
+    const communityRecipients = await getPool().query(
+      `SELECT user_id FROM chat_message_receipts WHERE message_id = $1 ORDER BY user_id`,
+      [communityMessage.data.message.id],
+    );
+    assert.equal(communityRecipients.rows.length, 2, "community receipts should include each other active member");
+    const memberCookies = new Map([
+      [requesterId, requesterCookie],
+      [adminId, adminCookie],
+    ]);
+    const firstCommunityReceipt = communityRecipients.rows[0];
+    const firstCommunityRead = await call("/api/chat/messages/receipts/read", {
+      method: "POST",
+      cookie: memberCookies.get(firstCommunityReceipt.user_id),
+      body: { messageIds: [communityMessage.data.message.id] },
+    });
+    assert.equal(firstCommunityRead.response.status, 200);
+    const partiallyReadCommunity = await call(
+      "/api/chat/conversations/community/messages",
+      { cookie: donorCookie },
+    );
+    const partialCommunityReceipt = partiallyReadCommunity.data.messages.find(
+      (message) => message.id === communityMessage.data.message.id,
+    );
+    assert.equal(partialCommunityReceipt.delivery_status, "sent");
+    assert.equal(partialCommunityReceipt.read_count, 1);
+    const remainingCommunityReceipts = communityRecipients.rows.slice(1);
+    for (const receipt of remainingCommunityReceipts) {
+      const markedRead = await call("/api/chat/messages/receipts/read", {
+        method: "POST",
+        cookie: memberCookies.get(receipt.user_id),
+        body: { messageIds: [communityMessage.data.message.id] },
+      });
+      assert.equal(markedRead.response.status, 200);
+    }
+    const fullyReadCommunity = await call(
+      "/api/chat/conversations/community/messages",
+      { cookie: donorCookie },
+    );
+    const allCommunityReceipts = fullyReadCommunity.data.messages.find(
+      (message) => message.id === communityMessage.data.message.id,
+    );
+    assert.equal(allCommunityReceipts.delivery_status, "read");
+    assert.equal(allCommunityReceipts.read_count, allCommunityReceipts.recipient_count);
     const messageReport = await call(
       `/api/chat/messages/${communityMessage.data.message.id}/report`,
       {

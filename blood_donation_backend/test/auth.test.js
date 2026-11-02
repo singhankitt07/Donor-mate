@@ -46,6 +46,7 @@ test("account and donor endpoints require a session", async () => {
     ["/api/chat/conversations", "POST"],
     ["/api/chat/conversations/community/messages", "GET"],
     ["/api/chat/conversations/community/messages", "POST"],
+    ["/api/chat/messages/receipts/read", "POST"],
     ["/api/chat/messages/message-1", "DELETE"],
     ["/api/chat/messages/message-1/report", "POST"],
   ];

@@ -1,5 +1,5 @@
 import { getPool } from "../config/db.js";
-import { subscribeToChatEvents } from "../services/chatEvents.js";
+import { subscribeToChatNotifications } from "../services/chatEvents.js";
 import {
   ChatAttachmentValidationError,
   ChatMediaConfigurationError,
@@ -11,6 +11,86 @@ import {
 const messageLimit = 100;
 const allowedReactions = new Set(["❤️", "👍", "🙏", "🎉", "😊"]);
 const allowedChatThemes = new Set(["rose", "ocean", "meadow", "lavender", "sunset"]);
+
+const refreshMessageReceiptState = async (pool, messageIds) => {
+  if (!messageIds.length) return;
+  const { rows } = await pool.query(
+    `WITH receipt_totals AS (
+       SELECT message_id,
+              COUNT(*)::int AS recipient_count,
+              COUNT(*) FILTER (
+                WHERE delivery_status IN ('delivered', 'read')
+              )::int AS delivered_count,
+              COUNT(*) FILTER (WHERE delivery_status = 'read')::int AS read_count,
+              MAX(delivered_at) AS delivered_at,
+              MAX(read_at) AS read_at
+       FROM chat_message_receipts
+       WHERE message_id = ANY($1::text[])
+       GROUP BY message_id
+     ),
+     next_states AS (
+       SELECT message_id,
+              CASE
+                WHEN recipient_count > 0 AND read_count = recipient_count THEN 'read'
+                WHEN recipient_count > 0 AND delivered_count = recipient_count THEN 'delivered'
+                ELSE 'sent'
+              END AS delivery_status,
+              delivered_at,
+              read_at
+       FROM receipt_totals
+     )
+     UPDATE chat_messages AS message
+     SET delivery_status = CASE
+           WHEN message.delivery_status = 'read' OR next_states.delivery_status = 'read'
+             THEN 'read'
+           WHEN message.delivery_status = 'delivered' OR next_states.delivery_status = 'delivered'
+             THEN 'delivered'
+           ELSE 'sent'
+         END,
+         delivered_at = CASE
+           WHEN message.delivered_at IS NOT NULL THEN message.delivered_at
+           WHEN next_states.delivery_status IN ('delivered', 'read')
+             THEN COALESCE(next_states.delivered_at, NOW())
+           ELSE NULL
+         END,
+         read_at = CASE
+           WHEN message.read_at IS NOT NULL THEN message.read_at
+           WHEN next_states.delivery_status = 'read'
+             THEN COALESCE(next_states.read_at, NOW())
+           ELSE NULL
+         END
+     FROM next_states
+     WHERE message.id = next_states.message_id
+     RETURNING message.conversation_id`,
+    [messageIds],
+  );
+  const conversationIds = [...new Set(rows.map((row) => row.conversation_id))];
+  if (conversationIds.length) {
+    await pool.query(
+      `SELECT pg_notify('chat_messages', conversations.conversation_id)
+       FROM unnest($1::text[]) AS conversations(conversation_id)`,
+      [conversationIds],
+    );
+  }
+};
+
+const markPendingMessagesDelivered = async (pool, userId, conversationId = null) => {
+  const { rows } = await pool.query(
+    `UPDATE chat_message_receipts AS receipt
+     SET delivery_status = 'delivered',
+         delivered_at = COALESCE(receipt.delivered_at, NOW())
+     FROM chat_messages AS message
+     WHERE receipt.message_id = message.id
+       AND receipt.user_id = $1
+       AND receipt.delivery_status = 'sent'
+       AND ($2::text IS NULL OR message.conversation_id = $2)
+       AND message.status = 'visible'
+     RETURNING receipt.message_id`,
+    [userId, conversationId],
+  );
+  await refreshMessageReceiptState(pool, rows.map((row) => row.message_id));
+  return rows.length;
+};
 
 const findConversationForUser = async (pool, conversationId, userId) => {
   const { rows } = await pool.query(
@@ -396,6 +476,10 @@ export const getChatMessages = async (req, res) => {
                 message.parent_message_id, sender.name AS sender_name,
                 (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar,
                 message.attachment_type, message.attachment_mime, message.attachment_size,
+                message.delivery_status, message.sent_at, message.delivered_at, message.read_at,
+                COALESCE(receipt_totals.recipient_count, 0) AS recipient_count,
+                COALESCE(receipt_totals.delivered_count, 0) AS delivered_count,
+                COALESCE(receipt_totals.read_count, 0) AS read_count,
                 parent.body AS parent_body,
                 parent_sender.name AS parent_sender_name,
                 EXISTS (
@@ -419,6 +503,15 @@ export const getChatMessages = async (req, res) => {
          FROM chat_messages AS message
          JOIN users AS sender ON sender.id = message.sender_id
          LEFT JOIN chat_profiles AS sender_profile ON sender_profile.user_id = sender.id
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS recipient_count,
+                  COUNT(*) FILTER (
+                    WHERE delivery_status IN ('delivered', 'read')
+                  )::int AS delivered_count,
+                  COUNT(*) FILTER (WHERE delivery_status = 'read')::int AS read_count
+           FROM chat_message_receipts
+           WHERE message_id = message.id
+         ) AS receipt_totals ON true
          LEFT JOIN chat_messages AS parent
            ON parent.id = message.parent_message_id AND parent.status = 'visible'
          LEFT JOIN users AS parent_sender ON parent_sender.id = parent.sender_id
@@ -436,23 +529,6 @@ export const getChatMessages = async (req, res) => {
          ORDER BY ${messageOrder}
          LIMIT $3
        ),
-       record_reads AS (
-         INSERT INTO chat_message_reads (message_id, user_id)
-         SELECT id, $2
-         FROM selected_messages
-         WHERE sender_id <> $2
-         ON CONFLICT (message_id, user_id) DO NOTHING
-         RETURNING message_id, user_id
-       ),
-       read_totals AS (
-         SELECT message_id, COUNT(*)::int AS read_count
-         FROM (
-           SELECT message_id, user_id FROM chat_message_reads
-           UNION
-           SELECT message_id, user_id FROM record_reads
-         ) AS receipts
-         GROUP BY message_id
-       ),
        latest_selected_message AS (
          SELECT id, created_at
          FROM selected_messages
@@ -468,14 +544,8 @@ export const getChatMessages = async (req, res) => {
          )
        )
        SELECT COALESCE((
-                SELECT json_agg(
-                  to_jsonb(message) || jsonb_build_object(
-                    'read_count', COALESCE(read_totals.read_count, 0)
-                  )
-                  ORDER BY message.created_at, message.id
-                )
+                SELECT json_agg(to_jsonb(message) ORDER BY message.created_at, message.id)
                 FROM selected_messages AS message
-                LEFT JOIN read_totals ON read_totals.message_id = message.id
               ), '[]'::json) AS messages,
               (
                 SELECT json_build_object(
@@ -506,6 +576,42 @@ export const getChatMessages = async (req, res) => {
   } catch (error) {
     console.error("Load chat messages failed:", error.message);
     return res.status(500).json({ message: "Unable to load messages right now." });
+  }
+};
+
+export const markChatMessagesRead = async (req, res) => {
+  const messageIds = Array.isArray(req.body?.messageIds)
+    ? [...new Set(req.body.messageIds)]
+    : [];
+  if (
+    !messageIds.length ||
+    messageIds.length > messageLimit ||
+    messageIds.some((id) => typeof id !== "string" || !id || id.length > 200)
+  ) {
+    return res.status(400).json({ message: "Choose up to 100 valid messages to mark as read." });
+  }
+  try {
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `UPDATE chat_message_receipts AS receipt
+       SET delivery_status = 'read',
+           delivered_at = COALESCE(receipt.delivered_at, NOW()),
+           read_at = COALESCE(receipt.read_at, NOW())
+       FROM chat_messages AS message
+       WHERE receipt.message_id = message.id
+         AND receipt.user_id = $1
+         AND receipt.delivery_status <> 'read'
+         AND message.id = ANY($2::text[])
+         AND message.status = 'visible'
+       RETURNING receipt.message_id`,
+      [req.user.id, messageIds],
+    );
+    const updatedIds = rows.map((row) => row.message_id);
+    await refreshMessageReceiptState(pool, updatedIds);
+    return res.status(200).json({ updatedCount: updatedIds.length });
+  } catch (error) {
+    console.error("Mark chat messages read failed:", error.message);
+    return res.status(500).json({ message: "Unable to update message receipts right now." });
   }
 };
 
@@ -825,6 +931,8 @@ export const sendChatMessage = async (req, res) => {
     return res.status(400).json({ message: "Send a message with up to 2,000 characters or attach an image, video, or voice note." });
   }
   let storedAttachment;
+  let client;
+  let committed = false;
   try {
     const pool = getPool();
     const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id);
@@ -855,26 +963,15 @@ export const sendChatMessage = async (req, res) => {
     if (req.file) {
       storedAttachment = await storeChatAttachment(req.file, `chat/${conversation.id}`);
     }
-    const { rows } = await pool.query(
-      `WITH sent AS (
-         INSERT INTO chat_messages (
-           conversation_id, sender_id, body, parent_message_id,
-           attachment_key, attachment_type, attachment_mime, attachment_size
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         RETURNING id, conversation_id, body, created_at, sender_id, parent_message_id,
-                   attachment_type, attachment_mime, attachment_size
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const { rows: sentRows } = await client.query(
+      `INSERT INTO chat_messages (
+         conversation_id, sender_id, body, parent_message_id,
+         attachment_key, attachment_type, attachment_mime, attachment_size
        )
-       SELECT sent.id, sent.body, sent.created_at, sent.sender_id,
-              sent.parent_message_id, sent.attachment_type,
-              sent.attachment_mime, sent.attachment_size,
-            0::int AS read_count,
-            sender.name AS sender_name,
-            (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar,
-            pg_notify('chat_messages', sent.conversation_id) AS notified
-       FROM sent
-       JOIN users AS sender ON sender.id = sent.sender_id
-       LEFT JOIN chat_profiles AS sender_profile ON sender_profile.user_id = sender.id`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       RETURNING id, conversation_id, sent_at`,
       [
         conversation.id,
         req.user.id,
@@ -886,12 +983,87 @@ export const sendChatMessage = async (req, res) => {
         storedAttachment?.size ?? null,
       ],
     );
-    if (!rows[0]) throw new Error("Chat message insert did not return a saved message.");
+    const sent = sentRows[0];
+    if (!sent) throw new Error("Chat message insert did not return a saved message.");
+    await client.query(
+      `WITH recipients AS (
+         SELECT CASE
+                  WHEN participant_one_id = $2 THEN participant_two_id
+                  ELSE participant_one_id
+                END AS user_id
+         FROM chat_conversations
+         WHERE id = $1 AND kind = 'direct'
+         UNION
+         SELECT recipient.id
+         FROM users AS recipient
+         WHERE $3 = 'community'
+           AND recipient.id <> $2
+           AND recipient.status <> 'suspended'
+           AND NOT EXISTS (
+             SELECT 1 FROM chat_blocks
+             WHERE (user_id = recipient.id AND blocked_user_id = $2)
+                OR (user_id = $2 AND blocked_user_id = recipient.id)
+           )
+       )
+       INSERT INTO chat_message_receipts (
+         message_id, user_id, delivery_status, sent_at, delivered_at
+       )
+       SELECT $4, recipients.user_id,
+              CASE WHEN EXISTS (
+                SELECT 1
+                FROM chat_live_connections AS connection
+                WHERE connection.user_id = recipients.user_id
+                  AND (connection.conversation_id IS NULL OR connection.conversation_id = $1)
+                  AND connection.expires_at > NOW()
+              ) THEN 'delivered' ELSE 'sent' END,
+              $5::timestamptz,
+              CASE WHEN EXISTS (
+                SELECT 1
+                FROM chat_live_connections AS connection
+                WHERE connection.user_id = recipients.user_id
+                  AND (connection.conversation_id IS NULL OR connection.conversation_id = $1)
+                  AND connection.expires_at > NOW()
+              ) THEN $5::timestamptz ELSE NULL END
+       FROM recipients`,
+      [conversation.id, req.user.id, conversation.kind, sent.id, sent.sent_at],
+    );
+    await refreshMessageReceiptState(client, [sent.id]);
+    await client.query("SELECT pg_notify('chat_messages', $1)", [conversation.id]);
+    await client.query("COMMIT");
+    committed = true;
+    const { rows } = await pool.query(
+      `SELECT message.id, message.body, message.created_at, message.sender_id,
+              message.parent_message_id, message.attachment_type, message.attachment_mime,
+              message.attachment_size, message.delivery_status, message.sent_at,
+              message.delivered_at, message.read_at,
+              (SELECT COUNT(*)::int FROM chat_message_receipts
+               WHERE message_id = message.id) AS recipient_count,
+              (SELECT COUNT(*)::int FROM chat_message_receipts
+               WHERE message_id = message.id AND delivery_status IN ('delivered', 'read')
+              ) AS delivered_count,
+              (SELECT COUNT(*)::int FROM chat_message_receipts
+               WHERE message_id = message.id AND delivery_status = 'read') AS read_count,
+              sender.name AS sender_name,
+              (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar
+       FROM chat_messages AS message
+       JOIN users AS sender ON sender.id = message.sender_id
+       LEFT JOIN chat_profiles AS sender_profile ON sender_profile.user_id = sender.id
+       WHERE message.id = $1`,
+      [sent.id],
+    );
+    if (!rows[0]) throw new Error("Saved chat message could not be loaded.");
     return res.status(201).json({
       message: rows[0],
     });
   } catch (error) {
-    if (storedAttachment) {
+    if (client && !committed) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Roll back chat message send failed:", rollbackError.message);
+      }
+    }
+    if (storedAttachment && !committed) {
       try {
         await removeChatAttachment(storedAttachment.key);
       } catch (cleanupError) {
@@ -906,6 +1078,8 @@ export const sendChatMessage = async (req, res) => {
     }
     console.error("Send chat message failed:", error.message);
     return res.status(500).json({ message: "Unable to send your message right now." });
+  } finally {
+    client?.release();
   }
 };
 
@@ -965,17 +1139,44 @@ export const toggleChatReaction = async (req, res) => {
 };
 
 export const streamChatEvents = async (req, res) => {
-  const conversationId = typeof req.query.conversationId === "string"
-    ? req.query.conversationId
-    : "";
-  if (!conversationId) {
-    return res.status(400).json({ message: "Choose a conversation to receive live updates." });
-  }
-
   try {
-    const conversation = await findConversationForUser(getPool(), conversationId, req.user.id);
-    if (!conversation) {
-      return res.status(404).json({ message: "Conversation not found." });
+    const pool = getPool();
+    let closed = false;
+    let connectionId;
+    let heartbeat;
+    const unsubscribe = await subscribeToChatNotifications(
+      (conversationId) => {
+        void (async () => {
+          const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+          if (!conversation) return;
+          await markPendingMessagesDelivered(pool, req.user.id, conversation.id);
+          if (!closed && !res.writableEnded) {
+            res.write(`event: message\ndata: ${JSON.stringify({ conversationId: conversation.id })}\n\n`);
+          }
+        })().catch((error) => {
+          console.error("Deliver pending chat messages failed:", error.message);
+          if (!res.writableEnded) res.end();
+        });
+      },
+      (error) => {
+        console.error("Chat event stream connection failed:", error.message);
+        if (!res.writableEnded) res.end();
+      },
+    );
+    try {
+      await pool.query("DELETE FROM chat_live_connections WHERE expires_at <= NOW()");
+      const { rows } = await pool.query(
+        `INSERT INTO chat_live_connections (user_id, conversation_id)
+         VALUES ($1, NULL)
+         RETURNING id`,
+        [req.user.id],
+      );
+      connectionId = rows[0]?.id;
+      if (!connectionId) throw new Error("Chat live connection was not recorded.");
+      await markPendingMessagesDelivered(pool, req.user.id);
+    } catch (error) {
+      await unsubscribe();
+      throw error;
     }
 
     res.status(200).set({
@@ -986,20 +1187,35 @@ export const streamChatEvents = async (req, res) => {
     });
     res.flushHeaders();
 
-    const sendUpdate = (changedConversationId) => {
-      if (changedConversationId === conversation.id && !res.writableEnded) {
-        res.write("event: message\ndata: {}\n\n");
+    const refreshConnection = async () => {
+      try {
+        await pool.query(
+          `UPDATE chat_live_connections
+           SET expires_at = NOW() + INTERVAL '60 seconds'
+           WHERE id = $1 AND user_id = $2`,
+          [connectionId, req.user.id],
+        );
+        if (!res.writableEnded) res.write(": keep-alive\n\n");
+      } catch (error) {
+        console.error("Refresh chat live connection failed:", error.message);
+        if (!res.writableEnded) res.end();
       }
     };
-    const unsubscribe = subscribeToChatEvents(sendUpdate);
-    const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(": keep-alive\n\n");
-    }, 25000);
+    heartbeat = setInterval(() => void refreshConnection(), 20000);
     res.write("event: ready\ndata: {}\n\n");
 
-    res.on("close", () => {
+    res.on("close", async () => {
+      closed = true;
       clearInterval(heartbeat);
-      unsubscribe();
+      await unsubscribe();
+      try {
+        await pool.query(
+          "DELETE FROM chat_live_connections WHERE id = $1 AND user_id = $2",
+          [connectionId, req.user.id],
+        );
+      } catch (error) {
+        console.error("Remove chat live connection failed:", error.message);
+      }
     });
   } catch (error) {
     console.error("Start chat event stream failed:", error.message);
