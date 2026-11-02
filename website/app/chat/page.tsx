@@ -96,6 +96,22 @@ const chatThemes: { id: ChatTheme; label: string }[] = [
 const maxAttachmentBytes = 3 * 1024 * 1024;
 
 const quickReactions = ["❤️", "👍", "🙏", "🎉", "😊"];
+type CommunityChannel = "general" | "questions" | "events" | "stories" | "mods";
+
+const communityChannels: { id: CommunityChannel; label: string; description: string }[] = [
+  { id: "general", label: "General", description: "Daily updates and check-ins" },
+  { id: "questions", label: "Questions", description: "Help and support" },
+  { id: "events", label: "Events", description: "Volunteer meetups and drives" },
+  { id: "stories", label: "Stories", description: "Donor wins and community wins" },
+  { id: "mods", label: "Moderators", description: "Official updates and safety" },
+];
+
+const communityAnnouncements = [
+  { title: "Weekend blood drive", detail: "Volunteers are needed at the East Campus drive on Saturday at 9:00 AM." },
+  { title: "New donor resources", detail: "Eligibility checklist and post-donation recovery tips are pinned in the help channel." },
+];
+
+const communityMentions = ["@everyone", "@moderators", "@volunteers", "@donors"];
 
 function formatLastSeen(value: string | null) {
   if (!value) return "Last seen unavailable";
@@ -184,6 +200,7 @@ export default function ChatPage() {
     otherLastSeenAt: null,
   });
   const [chatTheme, setChatTheme] = useState<ChatTheme>("rose");
+  const [selectedCommunityChannel, setSelectedCommunityChannel] = useState<CommunityChannel>("general");
   const [profileAvatarUrl, setProfileAvatarUrl] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<ChatStatus[]>([]);
   const [statusBody, setStatusBody] = useState("");
@@ -964,6 +981,14 @@ export default function ChatPage() {
     setEmojiPickerOpen(false);
   }
 
+  function insertMention(mention: string) {
+    setMessageBody((current) => {
+      const trimmed = current.trimEnd();
+      return trimmed ? `${trimmed} ${mention} ` : `${mention} `;
+    });
+    messageInputRef.current?.focus();
+  }
+
   async function toggleReaction(messageId: string, emoji: string) {
     const conversationId = activeId;
     if (!conversationId) return;
@@ -1336,6 +1361,50 @@ export default function ChatPage() {
                   )}
                 </div>
               </header>
+              {activeConversation.kind === "community" && (
+                <div className="chat-community-bar" role="tablist" aria-label="Community channels">
+                  {communityChannels.map((channel) => (
+                    <button
+                      key={channel.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selectedCommunityChannel === channel.id}
+                      className={selectedCommunityChannel === channel.id ? "chat-channel-button active" : "chat-channel-button"}
+                      onClick={() => setSelectedCommunityChannel(channel.id)}
+                    >
+                      <span>{channel.label}</span>
+                      <small>{channel.description}</small>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {activeConversation.kind === "community" && (
+                <div className="chat-community-overview">
+                  <div className="chat-community-card">
+                    <span className="chat-community-card-label">Community pulse</span>
+                    <b>46 members online</b>
+                    <small>Across volunteer, donor, and moderator conversations</small>
+                  </div>
+                  <div className="chat-community-card">
+                    <span className="chat-community-card-label">Next event</span>
+                    <b>Saturday donor orientation</b>
+                    <small>9:00 AM · Community center hall</small>
+                  </div>
+                </div>
+              )}
+              {activeConversation.kind === "community" && communityAnnouncements.length > 0 && (
+                <div className="chat-announcement-banner" aria-live="polite">
+                  <b>Announcements</b>
+                  <ul>
+                    {communityAnnouncements.map((item) => (
+                      <li key={item.title}>
+                        <strong>{item.title}</strong>
+                        <span>{item.detail}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
               {pinnedMessage && (
                 <div className="chat-pinned-message">
                   <b>📌 Pinned by a moderator · {pinnedMessage.sender_name}</b>
@@ -1621,6 +1690,15 @@ export default function ChatPage() {
                       previewConfig={{ showPreview: false }}
                       searchPlaceHolder="Search all emojis"
                     />
+                  </div>
+                )}
+                {activeConversation.kind === "community" && (
+                  <div className="chat-mention-row" aria-label="Quick mentions">
+                    {communityMentions.map((mention) => (
+                      <button key={mention} type="button" className="chat-mention-button" onClick={() => insertMention(mention)}>
+                        {mention}
+                      </button>
+                    ))}
                   </div>
                 )}
                 <label className="visually-hidden" htmlFor="chat-message">Write a message</label>
