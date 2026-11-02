@@ -2,6 +2,7 @@
 
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import EmojiPicker, { EmojiClickData } from "emoji-picker-react";
 import {
   ApiError,
   apiRequest,
@@ -15,6 +16,7 @@ type Conversation = {
   topic: string | null;
   muted: boolean;
   otherUserId: string | null;
+  otherHasAvatar: boolean;
   lastMessage: string | null;
   lastMessageAt: string | null;
   unreadCount: number;
@@ -30,12 +32,26 @@ type ChatMessage = {
   parent_message_id?: string | null;
   parent_body?: string | null;
   parent_sender_name?: string | null;
-  attachment_type?: "image" | "audio" | null;
+  attachment_type?: "image" | "audio" | "video" | null;
   attachment_mime?: string | null;
   attachment_size?: number | null;
+  sender_has_avatar?: boolean;
+  read_count?: number;
   pinned?: boolean;
   delivery?: "sending";
   localConversationId?: string;
+};
+
+type ChatStatus = {
+  id: string;
+  user_id: string;
+  user_name: string;
+  body: string;
+  media_type: "image" | "video" | null;
+  mediaUrl: string | null;
+  has_avatar: boolean;
+  created_at: string;
+  expires_at: string;
 };
 
 type MessageReaction = {
@@ -73,7 +89,6 @@ const chatThemes: { id: ChatTheme; label: string }[] = [
 ];
 const maxAttachmentBytes = 3 * 1024 * 1024;
 
-const messageEmojis = ["😀", "😂", "🥰", "🙏", "❤️", "👍", "🎉", "🩸", "✨", "🤗"];
 const quickReactions = ["❤️", "👍", "🙏", "🎉", "😊"];
 
 function formatLastSeen(value: string | null) {
@@ -89,7 +104,7 @@ function formatLastSeen(value: string | null) {
   return `Last seen ${date.toLocaleDateString([], { day: "numeric", month: "short" })} at ${time}`;
 }
 
-function MediaIcon({ kind }: { kind: "image" | "audio" | "notification" }) {
+function MediaIcon({ kind }: { kind: "image" | "audio" | "video" | "notification" }) {
   if (kind === "image") {
     return (
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -107,11 +122,38 @@ function MediaIcon({ kind }: { kind: "image" | "audio" | "notification" }) {
       </svg>
     );
   }
+  if (kind === "video") {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="5" width="13" height="14" rx="2" />
+        <path d="m16 10 5-3v10l-5-3z" />
+      </svg>
+    );
+  }
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
       <path d="M10 21h4" />
     </svg>
+  );
+}
+
+function ChatAvatar({
+  label,
+  avatarUrl,
+  isCommunity = false,
+}: {
+  label: string;
+  avatarUrl?: string | null;
+  isCommunity?: boolean;
+}) {
+  return (
+    <span className="chat-avatar" aria-hidden="true">
+      {avatarUrl ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={avatarUrl} alt="" />
+      ) : isCommunity ? "✦" : label.slice(0, 1).toUpperCase()}
+    </span>
   );
 }
 
@@ -136,6 +178,11 @@ export default function ChatPage() {
     otherLastSeenAt: null,
   });
   const [chatTheme, setChatTheme] = useState<ChatTheme>("rose");
+  const [profileAvatarUrl, setProfileAvatarUrl] = useState<string | null>(null);
+  const [statuses, setStatuses] = useState<ChatStatus[]>([]);
+  const [statusBody, setStatusBody] = useState("");
+  const [statusMedia, setStatusMedia] = useState<File | null>(null);
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [selectedAttachment, setSelectedAttachment] = useState<File | null>(null);
   const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState("");
   const [recordingVoice, setRecordingVoice] = useState(false);
@@ -152,6 +199,8 @@ export default function ChatPage() {
   const bottomRef = useRef<HTMLDivElement>(null);
   const messageInputRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
+  const statusMediaInputRef = useRef<HTMLInputElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordingStreamRef = useRef<MediaStream | null>(null);
   const recordingChunksRef = useRef<Blob[]>([]);
@@ -212,6 +261,16 @@ export default function ChatPage() {
     setBlockedUsers(result.blockedUsers);
   }
 
+  async function loadChatProfile() {
+    const result = await apiRequest<{ avatarUrl: string | null }>("/api/chat/profile");
+    setProfileAvatarUrl(result.avatarUrl);
+  }
+
+  async function loadChatStatuses() {
+    const result = await apiRequest<{ statuses: ChatStatus[] }>("/api/chat/statuses");
+    setStatuses(result.statuses);
+  }
+
   async function loadChatPreferences() {
     const result = await apiRequest<{ theme: ChatTheme }>("/api/chat/preferences");
     setChatTheme(result.theme);
@@ -224,7 +283,13 @@ export default function ChatPage() {
         const profile = await apiRequest<{ user: User }>("/api/auth/me");
         if (!active) return;
         setUser(profile.user);
-        await Promise.all([loadConversations(), loadBlockedUsers(), loadChatPreferences()]);
+        await Promise.all([
+          loadConversations(),
+          loadBlockedUsers(),
+          loadChatPreferences(),
+          loadChatProfile(),
+          loadChatStatuses(),
+        ]);
       } catch (reason) {
         if (reason instanceof ApiError && reason.status === 401) {
           router.replace("/login?next=%2Fchat");
@@ -254,6 +319,16 @@ export default function ChatPage() {
     if (user && notificationPermission === "default") setNotificationPromptOpen(true);
     else setNotificationPromptOpen(false);
   }, [notificationPermission, user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const interval = window.setInterval(() => {
+      void loadChatStatuses().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Community statuses could not be refreshed.");
+      });
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, [user?._id]);
 
   useEffect(() => {
     if (!selectedAttachment || !selectedAttachment.type.startsWith("image/")) {
@@ -456,16 +531,117 @@ export default function ChatPage() {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = "";
     if (!file) return;
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
-      setError("Choose a JPEG, PNG, or WebP image.");
+    if (!["image/jpeg", "image/png", "image/webp", "video/mp4", "video/webm"].includes(file.type)) {
+      setError("Choose a JPEG, PNG, or WebP image, or an MP4/WebM video.");
       return;
     }
     if (file.size > maxAttachmentBytes) {
-      setError("Images must be 3 MB or smaller.");
+      setError("Images and videos must be 3 MB or smaller.");
       return;
     }
     setError("");
     setSelectedAttachment(file);
+  }
+
+  function chooseStatusMedia(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (!["image/jpeg", "image/png", "image/webp", "video/mp4", "video/webm"].includes(file.type)) {
+      setError("Choose a JPEG, PNG, or WebP image, or an MP4/WebM video.");
+      return;
+    }
+    if (file.size > maxAttachmentBytes) {
+      setError("Status images and videos must be 3 MB or smaller.");
+      return;
+    }
+    setError("");
+    setStatusMedia(file);
+  }
+
+  async function saveProfileAvatar(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      setError("Choose a JPEG, PNG, or WebP profile photo.");
+      return;
+    }
+    if (file.size > maxAttachmentBytes) {
+      setError("Profile photos must be 3 MB or smaller.");
+      return;
+    }
+    const form = new FormData();
+    form.set("avatar", file);
+    setError("");
+    try {
+      const result = await apiRequest<{ avatarUrl: string }>("/api/chat/profile/avatar", {
+        method: "POST",
+        body: form,
+      });
+      setProfileAvatarUrl(`${result.avatarUrl}?updated=${Date.now()}`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Your profile photo could not be saved.");
+    }
+  }
+
+  async function publishStatus(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const body = statusBody.trim();
+    if (!body && !statusMedia) return;
+    setError("");
+    try {
+      const result = statusMedia
+        ? await apiRequest<{ status: ChatStatus }>("/api/chat/statuses", {
+          method: "POST",
+          body: (() => {
+            const form = new FormData();
+            form.set("body", body);
+            form.set("media", statusMedia);
+            return form;
+          })(),
+        })
+        : await apiRequest<{ status: ChatStatus }>("/api/chat/statuses", {
+          method: "POST",
+          body: JSON.stringify({ body }),
+        });
+      setStatuses((current) => [{
+        ...result.status,
+        user_name: user?.name ?? "You",
+        has_avatar: Boolean(profileAvatarUrl),
+      }, ...current]);
+      setStatusBody("");
+      setStatusMedia(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Your status could not be published.");
+    }
+  }
+
+  async function deleteStatus(statusId: string) {
+    if (!window.confirm("Delete this status for everyone?")) return;
+    setError("");
+    try {
+      await apiRequest(`/api/chat/statuses/${encodeURIComponent(statusId)}`, { method: "DELETE" });
+      setStatuses((current) => current.filter((status) => status.id !== statusId));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Your status could not be deleted.");
+    }
+  }
+
+  async function deleteMessage(messageId: string) {
+    if (!window.confirm("Permanently delete this message and its media for everyone?")) return;
+    setError("");
+    try {
+      await apiRequest(`/api/chat/messages/${encodeURIComponent(messageId)}`, { method: "DELETE" });
+      setMessages((current) => current.filter((message) => message.id !== messageId));
+      setReplyTarget((current) => current?.id === messageId ? null : current);
+      setPinnedMessage((current) => current?.id === messageId ? null : current);
+      void loadConversations().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+      });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Your message could not be deleted.");
+    }
   }
 
   async function toggleVoiceRecording() {
@@ -711,6 +887,11 @@ export default function ChatPage() {
     messageInputRef.current?.focus();
   }
 
+  function handleEmojiClick(emoji: EmojiClickData) {
+    insertEmoji(emoji.emoji);
+    setEmojiPickerOpen(false);
+  }
+
   async function toggleReaction(messageId: string, emoji: string) {
     const conversationId = activeId;
     if (!conversationId) return;
@@ -830,9 +1011,13 @@ export default function ChatPage() {
                   setShowConversationList(false);
                 }}
               >
-                <span className="chat-avatar" aria-hidden="true">
-                  {conversation.kind === "community" ? "✦" : conversation.name.slice(0, 1).toUpperCase()}
-                </span>
+                <ChatAvatar
+                  label={conversation.name}
+                  isCommunity={conversation.kind === "community"}
+                  avatarUrl={conversation.otherHasAvatar
+                    ? `/api/chat/users/${encodeURIComponent(conversation.otherUserId ?? "")}/avatar`
+                    : null}
+                />
                 <span className="chat-conversation-copy">
                   <b>{conversation.name}</b>
                   <small>{conversation.muted ? "Muted · " : ""}{conversation.lastMessage ?? conversation.topic ?? "Start a conversation"}</small>
@@ -841,7 +1026,100 @@ export default function ChatPage() {
               </button>
             ))}
           </div>
+          <details className="chat-status-section">
+            <summary>Community status <small>24 hours</small></summary>
+            <form className="chat-status-form" onSubmit={publishStatus}>
+              <label className="visually-hidden" htmlFor="chat-status-body">Write a status</label>
+              <textarea
+                id="chat-status-body"
+                value={statusBody}
+                onChange={(event) => setStatusBody(event.target.value)}
+                maxLength={700}
+                rows={2}
+                placeholder="Share a text status…"
+              />
+              <input
+                ref={statusMediaInputRef}
+                className="visually-hidden"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
+                aria-label="Choose status image or video"
+                onChange={chooseStatusMedia}
+              />
+              <div className="chat-status-form-actions">
+                <button
+                  className="chat-tool-button"
+                  type="button"
+                  onClick={() => statusMediaInputRef.current?.click()}
+                >
+                  Add image/video
+                </button>
+                <button
+                  className="button button-primary button-small"
+                  type="submit"
+                  disabled={!statusBody.trim() && !statusMedia}
+                >
+                  Post status
+                </button>
+              </div>
+              {statusMedia && (
+                <div className="chat-status-selected">
+                  <small>{statusMedia.name}</small>
+                  <button type="button" onClick={() => setStatusMedia(null)}>Remove</button>
+                </div>
+              )}
+            </form>
+            <div className="chat-status-list">
+              {statuses.length ? statuses.map((status) => (
+                <article className="chat-status-item" key={status.id}>
+                  <ChatAvatar
+                    label={status.user_name}
+                    avatarUrl={status.has_avatar
+                      ? `/api/chat/users/${encodeURIComponent(status.user_id)}/avatar`
+                      : null}
+                  />
+                  <div className="chat-status-content">
+                    <b>{status.user_name}{status.user_id === user._id ? " · You" : ""}</b>
+                    <small>Expires {new Date(status.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</small>
+                    {status.body && <p>{status.body}</p>}
+                    {status.media_type === "image" && status.mediaUrl && (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={status.mediaUrl} alt={`Status from ${status.user_name}`} loading="lazy" />
+                    )}
+                    {status.media_type === "video" && status.mediaUrl && (
+                      <video controls preload="metadata" src={status.mediaUrl} aria-label={`Status video from ${status.user_name}`} />
+                    )}
+                    {status.user_id === user._id && (
+                      <button type="button" onClick={() => void deleteStatus(status.id)}>Delete status</button>
+                    )}
+                  </div>
+                </article>
+              )) : <p className="chat-status-empty">No recent statuses. Share the first one.</p>}
+            </div>
+          </details>
           <div className="chat-settings">
+            <details className="chat-profile-settings">
+              <summary>Profile settings</summary>
+              <input
+                ref={avatarInputRef}
+                className="visually-hidden"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                aria-label="Choose profile photo"
+                onChange={(event) => void saveProfileAvatar(event)}
+              />
+              <div>
+                <ChatAvatar label={user.name} avatarUrl={profileAvatarUrl} />
+                <span><b>{user.name}</b><small>Your private chat profile</small></span>
+                <button
+                  className="chat-tool-button"
+                  type="button"
+                  onClick={() => avatarInputRef.current?.click()}
+                >
+                  Upload photo
+                </button>
+              </div>
+            </details>
             <fieldset className="chat-theme-settings">
               <legend>Chat appearance</legend>
               <div className="chat-theme-picker" role="group" aria-label="Choose chat colors">
@@ -930,9 +1208,13 @@ export default function ChatPage() {
                 >
                   ←
                 </button>
-                <span className="chat-avatar" aria-hidden="true">
-                  {activeConversation.kind === "community" ? "✦" : activeConversation.name.slice(0, 1).toUpperCase()}
-                </span>
+                <ChatAvatar
+                  label={activeConversation.name}
+                  isCommunity={activeConversation.kind === "community"}
+                  avatarUrl={activeConversation.otherHasAvatar
+                    ? `/api/chat/users/${encodeURIComponent(activeConversation.otherUserId ?? "")}/avatar`
+                    : null}
+                />
                 <span className="chat-panel-copy">
                   <b>{activeConversation.name}</b>
                   <small className="chat-presence-line">
@@ -1030,6 +1312,19 @@ export default function ChatPage() {
                       <b>{message.sender_id === user._id ? "You" : message.sender_name}</b>
                       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
                       {message.delivery && <small className="chat-message-delivery">Sending…</small>}
+                      {message.sender_id === user._id && !message.delivery && (
+                        <span
+                          className={`chat-message-receipt ${message.read_count ? "chat-message-receipt-seen" : ""}`}
+                          aria-label={message.read_count
+                            ? `Seen by ${message.read_count} ${message.read_count === 1 ? "member" : "members"}`
+                            : "Sent"}
+                          title={message.read_count
+                            ? `Seen by ${message.read_count} ${message.read_count === 1 ? "member" : "members"}`
+                            : "Sent"}
+                        >
+                          {message.read_count ? "✓✓" : "✓"}
+                        </span>
+                      )}
                     </div>
                     {message.parent_body && (
                       <blockquote className="chat-reply-quote">
@@ -1063,9 +1358,20 @@ export default function ChatPage() {
                         aria-label={`Voice message from ${message.sender_name}`}
                       />
                     )}
+                    {message.attachment_type === "video" && !message.delivery && (
+                      <video
+                        className="chat-video-message"
+                        controls
+                        preload="metadata"
+                        src={`/api/chat/messages/${encodeURIComponent(message.id)}/media`}
+                        aria-label={`Video from ${message.sender_name}`}
+                      />
+                    )}
                     {message.delivery && message.attachment_type && (
                       <small className="chat-message-delivery">
-                        Sending {message.attachment_type === "image" ? "image" : "voice note"}…
+                        Sending {message.attachment_type === "image"
+                          ? "image"
+                          : message.attachment_type === "video" ? "video" : "voice note"}…
                       </small>
                     )}
                     <div className="chat-reactions" aria-label="React to message">
@@ -1097,6 +1403,14 @@ export default function ChatPage() {
                           onClick={() => void updatePinnedMessage(message.id, !message.pinned)}
                         >
                           {message.pinned ? "Unpin" : "Pin"}
+                        </button>
+                      )}
+                      {message.sender_id === user._id && !message.delivery && (
+                        <button
+                          type="button"
+                          onClick={() => void deleteMessage(message.id)}
+                        >
+                          Delete for everyone
                         </button>
                       )}
                     </div>
@@ -1156,9 +1470,13 @@ export default function ChatPage() {
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={attachmentPreviewUrl} alt="Selected image preview" />
                     )
-                    : <span className="chat-media-icon"><MediaIcon kind="audio" /></span>}
+                    : <span className="chat-media-icon">
+                      <MediaIcon kind={selectedAttachment.type.startsWith("video/") ? "video" : "audio"} />
+                    </span>}
                   <span>
-                    <b>{selectedAttachment.type.startsWith("image/") ? "Image ready" : "Voice note ready"}</b>
+                    <b>{selectedAttachment.type.startsWith("image/")
+                      ? "Image ready"
+                      : selectedAttachment.type.startsWith("video/") ? "Video ready" : "Voice note ready"}</b>
                     <small>{(selectedAttachment.size / 1024).toFixed(0)} KB</small>
                   </span>
                   <button
@@ -1176,8 +1494,8 @@ export default function ChatPage() {
                     ref={imageInputRef}
                     className="visually-hidden"
                     type="file"
-                    accept="image/jpeg,image/png,image/webp"
-                    aria-label="Choose an image"
+                    accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
+                    aria-label="Choose an image or video"
                     onChange={chooseImage}
                   />
                   <button
@@ -1187,7 +1505,7 @@ export default function ChatPage() {
                     disabled={sending || recordingVoice}
                     onClick={() => imageInputRef.current?.click()}
                   >
-                    <span><MediaIcon kind="image" /></span> Image
+                    <span><MediaIcon kind="image" /></span> Image/video
                   </button>
                   <button
                     className={`chat-tool-button ${recordingVoice ? "chat-tool-recording" : ""}`}
@@ -1205,13 +1523,27 @@ export default function ChatPage() {
                     Recording voice note. Select Stop when finished; recordings stop at 60 seconds.
                   </p>
                 )}
-                <div className="chat-emoji-picker" aria-label="Add an emoji">
-                  {messageEmojis.map((emoji) => (
-                    <button key={emoji} type="button" aria-label={`Add ${emoji}`} onClick={() => insertEmoji(emoji)}>
-                      {emoji}
-                    </button>
-                  ))}
-                </div>
+                <button
+                  className="chat-emoji-toggle"
+                  type="button"
+                  aria-expanded={emojiPickerOpen}
+                  aria-label={emojiPickerOpen ? "Close emoji picker" : "Open emoji picker"}
+                  onClick={() => setEmojiPickerOpen((open) => !open)}
+                >
+                  ☺ <span>Emoji</span>
+                </button>
+                {emojiPickerOpen && (
+                  <div className="chat-emoji-picker" aria-label="Choose an emoji">
+                    <EmojiPicker
+                      onEmojiClick={handleEmojiClick}
+                      emojiStyle="native"
+                      height={350}
+                      width="100%"
+                      previewConfig={{ showPreview: false }}
+                      searchPlaceHolder="Search all emojis"
+                    />
+                  </div>
+                )}
                 <label className="visually-hidden" htmlFor="chat-message">Write a message</label>
                 <textarea
                   id="chat-message"

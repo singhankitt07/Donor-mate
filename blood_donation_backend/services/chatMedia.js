@@ -19,6 +19,10 @@ const audioExtensions = new Map([
   ["audio/webm", "webm"],
   ["audio/x-wav", "wav"],
 ]);
+const videoExtensions = new Map([
+  ["video/mp4", "mp4"],
+  ["video/webm", "webm"],
+]);
 
 const normalizeMimeType = (mimeType) => mimeType.split(";")[0].trim().toLowerCase();
 
@@ -61,21 +65,20 @@ const getChatMediaClient = () => {
   return client;
 };
 
-const singleAttachment = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: maxAttachmentBytes, files: 1, fields: 2, fieldSize: 2200 },
-  fileFilter(_req, file, callback) {
-    const mimeType = normalizeMimeType(file.mimetype);
-    if (imageTypes.has(mimeType) || audioExtensions.has(mimeType)) {
-      callback(null, true);
-      return;
-    }
-    callback(new Error("Choose a JPEG, PNG, or WebP image, or a supported audio recording."));
-  },
-}).single("attachment");
+const parseUpload = (fieldName, acceptedTypes, description) => {
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: maxAttachmentBytes, files: 1, fields: 2, fieldSize: 2200 },
+    fileFilter(_req, file, callback) {
+      if (acceptedTypes.has(normalizeMimeType(file.mimetype))) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error(description));
+    },
+  }).single(fieldName);
 
-export const parseChatAttachment = (req, res, next) => {
-  singleAttachment(req, res, (error) => {
+  return (req, res, next) => upload(req, res, (error) => {
     if (!error) {
       next();
       return;
@@ -94,12 +97,30 @@ export const parseChatAttachment = (req, res, next) => {
   });
 };
 
-export const storeChatAttachment = async (file, conversationId) => {
+export const parseChatAttachment = parseUpload(
+  "attachment",
+  new Set([...imageTypes, ...audioExtensions.keys(), ...videoExtensions.keys()]),
+  "Choose a JPEG, PNG, or WebP image, a supported audio recording, or an MP4/WebM video.",
+);
+export const parseChatStatusMedia = parseUpload(
+  "media",
+  new Set([...imageTypes, ...videoExtensions.keys()]),
+  "Choose a JPEG, PNG, or WebP image, or an MP4/WebM video.",
+);
+export const parseChatProfilePhoto = parseUpload(
+  "avatar",
+  imageTypes,
+  "Choose a JPEG, PNG, or WebP profile photo.",
+);
+
+export const storeChatAttachment = async (file, keyPrefix) => {
   const { bucket } = getChatMediaConfig();
   let body = file.buffer;
   let contentType = normalizeMimeType(file.mimetype);
   let extension;
   const isImage = imageTypes.has(contentType);
+  const isAudio = audioExtensions.has(contentType);
+  const isVideo = videoExtensions.has(contentType);
 
   if (isImage) {
     let image;
@@ -124,15 +145,19 @@ export const storeChatAttachment = async (file, conversationId) => {
     }
     contentType = "image/webp";
     extension = "webp";
-  } else {
+  } else if (isAudio) {
     extension = audioExtensions.get(contentType);
+  } else if (isVideo) {
+    extension = videoExtensions.get(contentType);
+  } else {
+    throw new ChatAttachmentValidationError("This attachment type is not supported.");
   }
 
   if (body.length > maxAttachmentBytes) {
     throw new ChatAttachmentValidationError("The optimized attachment is larger than 3 MB.");
   }
 
-  const key = `chat/${conversationId}/${randomUUID()}.${extension}`;
+  const key = `${keyPrefix}/${randomUUID()}.${extension}`;
   await getChatMediaClient().send(new PutObjectCommand({
     Bucket: bucket,
     Key: key,
@@ -144,7 +169,7 @@ export const storeChatAttachment = async (file, conversationId) => {
   }));
   return {
     key,
-    type: isImage ? "image" : "audio",
+    type: isImage ? "image" : isAudio ? "audio" : "video",
     mimeType: contentType,
     size: body.length,
   };

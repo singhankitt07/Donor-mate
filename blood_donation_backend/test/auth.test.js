@@ -32,6 +32,13 @@ test("account and donor endpoints require a session", async () => {
     ["/api/admin/chat-reports/report-1", "PATCH"],
     ["/api/chat/users?q=local", "GET"],
     ["/api/chat/users/user-1/report", "POST"],
+    ["/api/chat/profile", "GET"],
+    ["/api/chat/profile/avatar", "POST"],
+    ["/api/chat/users/user-1/avatar", "GET"],
+    ["/api/chat/statuses", "GET"],
+    ["/api/chat/statuses", "POST"],
+    ["/api/chat/statuses/status-1/media", "GET"],
+    ["/api/chat/statuses/status-1", "DELETE"],
     ["/api/chat/blocks", "GET"],
     ["/api/chat/blocks", "POST"],
     ["/api/chat/blocks/user-1", "DELETE"],
@@ -39,6 +46,7 @@ test("account and donor endpoints require a session", async () => {
     ["/api/chat/conversations", "POST"],
     ["/api/chat/conversations/community/messages", "GET"],
     ["/api/chat/conversations/community/messages", "POST"],
+    ["/api/chat/messages/message-1", "DELETE"],
     ["/api/chat/messages/message-1/report", "POST"],
   ];
   for (const [path, method] of endpoints) {

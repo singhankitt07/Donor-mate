@@ -460,6 +460,92 @@ if (!enabled) {
       0,
       JSON.stringify({ unread: unreadDirect, readAt: readMarker.rows[0]?.last_read_at }),
     );
+    const requesterReceipt = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    assert.equal(
+      requesterReceipt.data.messages.find((message) => message.id === directMessage.data.message.id).read_count,
+      1,
+      "the sender should see a read receipt after the recipient opens the conversation",
+    );
+
+    const deletableMessage = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { body: "This message should be deleted for everyone." },
+      },
+    );
+    assert.equal(deletableMessage.response.status, 201);
+    const cannotDeleteAnotherUsersMessage = await call(
+      `/api/chat/messages/${deletableMessage.data.message.id}`,
+      { method: "DELETE", cookie: donorCookie },
+    );
+    assert.equal(cannotDeleteAnotherUsersMessage.response.status, 404);
+    const deletedMessage = await call(
+      `/api/chat/messages/${deletableMessage.data.message.id}`,
+      { method: "DELETE", cookie: requesterCookie },
+    );
+    assert.equal(deletedMessage.response.status, 200, JSON.stringify(deletedMessage.data));
+    const messagesAfterDeletion = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: donorCookie },
+    );
+    assert.ok(!messagesAfterDeletion.data.messages.some(
+      (message) => message.id === deletableMessage.data.message.id,
+    ));
+
+    const profile = await call("/api/chat/profile", { cookie: requesterCookie });
+    assert.equal(profile.response.status, 200, JSON.stringify(profile.data));
+    assert.equal(profile.data.avatarUrl, null);
+    const emptyStatus = await call("/api/chat/statuses", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { body: "  " },
+    });
+    assert.equal(emptyStatus.response.status, 400);
+    const createdStatus = await call("/api/chat/statuses", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { body: "A status visible to signed-in members." },
+    });
+    assert.equal(createdStatus.response.status, 201, JSON.stringify(createdStatus.data));
+    assert.ok(new Date(createdStatus.data.status.expires_at) > new Date(createdStatus.data.status.created_at));
+    const visibleStatuses = await call("/api/chat/statuses", { cookie: donorCookie });
+    assert.ok(visibleStatuses.data.statuses.some(
+      (status) => status.id === createdStatus.data.status.id,
+    ));
+    const cannotDeleteAnotherUsersStatus = await call(
+      `/api/chat/statuses/${createdStatus.data.status.id}`,
+      { method: "DELETE", cookie: donorCookie },
+    );
+    assert.equal(cannotDeleteAnotherUsersStatus.response.status, 404);
+    const deletedStatus = await call(
+      `/api/chat/statuses/${createdStatus.data.status.id}`,
+      { method: "DELETE", cookie: requesterCookie },
+    );
+    assert.equal(deletedStatus.response.status, 200, JSON.stringify(deletedStatus.data));
+    const hiddenStatus = await call("/api/chat/statuses", { cookie: donorCookie });
+    assert.ok(!hiddenStatus.data.statuses.some(
+      (status) => status.id === createdStatus.data.status.id,
+    ));
+
+    const expiredStatus = await call("/api/chat/statuses", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { body: "This status will expire in the test." },
+    });
+    assert.equal(expiredStatus.response.status, 201);
+    await getPool().query(
+      "UPDATE chat_statuses SET expires_at = NOW() - INTERVAL '1 second' WHERE id = $1",
+      [expiredStatus.data.status.id],
+    );
+    const statusesAfterExpiry = await call("/api/chat/statuses", { cookie: donorCookie });
+    assert.ok(!statusesAfterExpiry.data.statuses.some(
+      (status) => status.id === expiredStatus.data.status.id,
+    ));
 
     const blocked = await call("/api/chat/blocks", {
       method: "POST",

@@ -2,9 +2,16 @@ import express from "express";
 import {
   blockChatUser,
   createDirectConversation,
+  createChatStatus,
+  deleteChatMessage,
+  deleteChatStatus,
   getChatMedia,
+  getChatProfile,
+  getChatProfileAvatar,
   getChatMessages,
   getChatPreferences,
+  getChatStatusMedia,
+  listChatStatuses,
   listBlockedChatUsers,
   listChatConversations,
   searchChatMessages,
@@ -15,11 +22,16 @@ import {
   streamChatEvents,
   toggleChatReaction,
   updateChatPresence,
+  updateChatProfileAvatar,
   updateChatPreferences,
   unblockChatUser,
 } from "../controllers/chatController.js";
 import { requireAuth } from "../middleware/authenticate.js";
-import { parseChatAttachment } from "../services/chatMedia.js";
+import {
+  parseChatAttachment,
+  parseChatProfilePhoto,
+  parseChatStatusMedia,
+} from "../services/chatMedia.js";
 
 const router = express.Router();
 
@@ -28,6 +40,13 @@ router.get("/events", streamChatEvents);
 router.get("/messages/search", searchChatMessages);
 router.get("/preferences", getChatPreferences);
 router.patch("/preferences", updateChatPreferences);
+router.get("/profile", getChatProfile);
+router.post("/profile/avatar", parseChatProfilePhoto, updateChatProfileAvatar);
+router.get("/users/:userId/avatar", getChatProfileAvatar);
+router.get("/statuses", listChatStatuses);
+router.post("/statuses", parseChatStatusMedia, createChatStatus);
+router.get("/statuses/:statusId/media", getChatStatusMedia);
+router.delete("/statuses/:statusId", deleteChatStatus);
 router.post("/presence", updateChatPresence);
 router.get("/users", searchChatUsers);
 router.post("/users/:userId/report", reportChatUser);
@@ -43,6 +62,7 @@ router.post(
   sendChatMessage,
 );
 router.get("/messages/:messageId/media", getChatMedia);
+router.delete("/messages/:messageId", deleteChatMessage);
 router.post("/messages/:messageId/reactions", toggleChatReaction);
 router.post("/messages/:messageId/report", reportChatMessage);
 

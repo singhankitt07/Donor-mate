@@ -228,7 +228,14 @@ export const connectDB = async () => {
             SELECT 1 FROM pg_constraint
             WHERE conrelid = 'chat_messages'::regclass
               AND conname = 'chat_messages_attachment_metadata_check'
+          ) OR EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_messages'::regclass
+              AND conname = 'chat_messages_attachment_metadata_check'
+              AND pg_get_constraintdef(oid) NOT ILIKE '%video%'
           ) THEN
+            ALTER TABLE chat_messages
+              DROP CONSTRAINT IF EXISTS chat_messages_attachment_metadata_check;
             ALTER TABLE chat_messages
               ADD CONSTRAINT chat_messages_attachment_metadata_check
               CHECK (
@@ -236,7 +243,7 @@ export const connectDB = async () => {
                   AND attachment_mime IS NULL AND attachment_size IS NULL)
                 OR
                 (attachment_key IS NOT NULL
-                  AND attachment_type IN ('image', 'audio')
+                  AND attachment_type IN ('image', 'audio', 'video')
                   AND attachment_mime IS NOT NULL
                   AND attachment_size BETWEEN 1 AND 3145728)
               );
@@ -256,6 +263,40 @@ export const connectDB = async () => {
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           last_read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           PRIMARY KEY (conversation_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_message_reads (
+          message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          read_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (message_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_profiles (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          avatar_key TEXT,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_statuses (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          body TEXT NOT NULL DEFAULT '',
+          media_key TEXT,
+          media_type TEXT,
+          media_mime TEXT,
+          media_size INTEGER,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW() + INTERVAL '24 hours',
+          CHECK (
+            length(body) BETWEEN 0 AND 700
+            AND (length(body) > 0 OR media_key IS NOT NULL)
+          ),
+          CHECK (
+            (media_key IS NULL AND media_type IS NULL AND media_mime IS NULL AND media_size IS NULL)
+            OR (media_key IS NOT NULL AND media_type IN ('image', 'video')
+                AND media_mime IS NOT NULL AND media_size BETWEEN 1 AND 3145728)
+          )
         );
 
         CREATE TABLE IF NOT EXISTS chat_conversation_preferences (
@@ -323,6 +364,10 @@ export const connectDB = async () => {
         CREATE INDEX IF NOT EXISTS chat_messages_sender_created_idx
           ON chat_messages (sender_id, created_at DESC)
           WHERE status = 'visible';
+        CREATE INDEX IF NOT EXISTS chat_statuses_user_expires_idx
+          ON chat_statuses (user_id, expires_at DESC);
+        CREATE INDEX IF NOT EXISTS chat_statuses_expires_idx
+          ON chat_statuses (expires_at);
         CREATE INDEX IF NOT EXISTS chat_conversations_participant_one_idx
           ON chat_conversations (participant_one_id, created_at DESC)
           WHERE kind = 'direct';

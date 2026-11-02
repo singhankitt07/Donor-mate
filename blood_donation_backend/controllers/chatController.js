@@ -51,9 +51,11 @@ export const listChatConversations = async (req, res) => {
     const { rows } = await getPool().query(
       `SELECT conversation.id, conversation.kind, conversation.name, conversation.topic,
               other.id AS other_user_id, other.name AS other_user_name,
+              (other_profile.avatar_key IS NOT NULL) AS other_has_avatar,
               CASE
                 WHEN latest.attachment_type = 'image' THEN 'Image'
                 WHEN latest.attachment_type = 'audio' THEN 'Voice note'
+                WHEN latest.attachment_type = 'video' THEN 'Video'
                 ELSE latest.body
               END AS last_message,
               latest.created_at AS last_message_at,
@@ -77,6 +79,7 @@ export const listChatConversations = async (req, res) => {
           WHEN conversation.participant_one_id = $1 THEN conversation.participant_two_id
           ELSE conversation.participant_one_id
         END
+       LEFT JOIN chat_profiles AS other_profile ON other_profile.user_id = other.id
        LEFT JOIN chat_conversation_reads AS reads
          ON reads.conversation_id = conversation.id AND reads.user_id = $1
        LEFT JOIN chat_conversation_preferences AS preferences
@@ -110,6 +113,7 @@ export const listChatConversations = async (req, res) => {
         topic: conversation.topic,
         muted: conversation.muted,
         otherUserId: conversation.other_user_id,
+        otherHasAvatar: conversation.other_has_avatar,
         lastMessage: conversation.last_message,
         lastMessageAt: conversation.last_message_at,
         unreadCount: conversation.unread_count,
@@ -390,6 +394,7 @@ export const getChatMessages = async (req, res) => {
        selected_messages AS (
          SELECT message.id, message.body, message.created_at, message.sender_id,
                 message.parent_message_id, sender.name AS sender_name,
+                (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar,
                 message.attachment_type, message.attachment_mime, message.attachment_size,
                 parent.body AS parent_body,
                 parent_sender.name AS parent_sender_name,
@@ -413,6 +418,7 @@ export const getChatMessages = async (req, res) => {
                 ), '[]'::json) AS reactions
          FROM chat_messages AS message
          JOIN users AS sender ON sender.id = message.sender_id
+         LEFT JOIN chat_profiles AS sender_profile ON sender_profile.user_id = sender.id
          LEFT JOIN chat_messages AS parent
            ON parent.id = message.parent_message_id AND parent.status = 'visible'
          LEFT JOIN users AS parent_sender ON parent_sender.id = parent.sender_id
@@ -430,6 +436,23 @@ export const getChatMessages = async (req, res) => {
          ORDER BY ${messageOrder}
          LIMIT $3
        ),
+       record_reads AS (
+         INSERT INTO chat_message_reads (message_id, user_id)
+         SELECT id, $2
+         FROM selected_messages
+         WHERE sender_id <> $2
+         ON CONFLICT (message_id, user_id) DO NOTHING
+         RETURNING message_id, user_id
+       ),
+       read_totals AS (
+         SELECT message_id, COUNT(*)::int AS read_count
+         FROM (
+           SELECT message_id, user_id FROM chat_message_reads
+           UNION
+           SELECT message_id, user_id FROM record_reads
+         ) AS receipts
+         GROUP BY message_id
+       ),
        latest_selected_message AS (
          SELECT id, created_at
          FROM selected_messages
@@ -445,8 +468,14 @@ export const getChatMessages = async (req, res) => {
          )
        )
        SELECT COALESCE((
-                SELECT json_agg(to_jsonb(message) ORDER BY message.created_at, message.id)
+                SELECT json_agg(
+                  to_jsonb(message) || jsonb_build_object(
+                    'read_count', COALESCE(read_totals.read_count, 0)
+                  )
+                  ORDER BY message.created_at, message.id
+                )
                 FROM selected_messages AS message
+                LEFT JOIN read_totals ON read_totals.message_id = message.id
               ), '[]'::json) AS messages,
               (
                 SELECT json_build_object(
@@ -505,13 +534,295 @@ export const getChatMedia = async (req, res) => {
   }
 };
 
+export const getChatProfile = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT avatar_key FROM chat_profiles WHERE user_id = $1`,
+      [req.user.id],
+    );
+    return res.status(200).json({
+      avatarUrl: rows[0]?.avatar_key
+        ? `/api/chat/users/${encodeURIComponent(req.user.id)}/avatar`
+        : null,
+    });
+  } catch (error) {
+    console.error("Load chat profile failed:", error.message);
+    return res.status(500).json({ message: "Unable to load your chat profile right now." });
+  }
+};
+
+export const updateChatProfileAvatar = async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ message: "Choose a profile photo to upload." });
+  }
+  let storedAvatar;
+  let previousAvatarKey;
+  let client;
+  let committed = false;
+  try {
+    const pool = getPool();
+    storedAvatar = await storeChatAttachment(req.file, `chat/profiles/${req.user.id}`);
+    client = await pool.connect();
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO chat_profiles (user_id) VALUES ($1)
+       ON CONFLICT (user_id) DO NOTHING`,
+      [req.user.id],
+    );
+    const { rows: profileRows } = await client.query(
+      `SELECT avatar_key FROM chat_profiles WHERE user_id = $1 FOR UPDATE`,
+      [req.user.id],
+    );
+    previousAvatarKey = profileRows[0]?.avatar_key ?? null;
+    const { rowCount } = await client.query(
+      `UPDATE chat_profiles
+       SET avatar_key = $2, updated_at = NOW()
+       WHERE user_id = $1`,
+      [req.user.id, storedAvatar.key],
+    );
+    if (!rowCount) throw new Error("Chat profile update did not return a saved profile.");
+    await client.query("COMMIT");
+    committed = true;
+    if (previousAvatarKey && previousAvatarKey !== storedAvatar.key) {
+      await removeChatAttachment(previousAvatarKey);
+    }
+    return res.status(200).json({
+      avatarUrl: `/api/chat/users/${encodeURIComponent(req.user.id)}/avatar`,
+    });
+  } catch (error) {
+    if (client && !committed) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Roll back chat profile update failed:", rollbackError.message);
+      }
+    }
+    if (storedAvatar && !committed) {
+      try {
+        await removeChatAttachment(storedAvatar.key);
+      } catch (cleanupError) {
+        console.error("Clean up unsaved chat profile photo failed:", cleanupError.message);
+      }
+    }
+    if (committed) {
+      console.error("Delete replaced chat profile photo failed:", error.message);
+      return res.status(500).json({
+        message: "Your new profile photo was saved, but the old photo could not be removed.",
+      });
+    }
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    if (error instanceof ChatAttachmentValidationError) {
+      return res.status(400).json({ message: error.message });
+    }
+    console.error("Update chat profile failed:", error.message);
+    return res.status(500).json({ message: "Unable to save your profile photo right now." });
+  } finally {
+    client?.release();
+  }
+};
+
+export const getChatProfileAvatar = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT profile.avatar_key
+       FROM chat_profiles AS profile
+       JOIN users AS user_row ON user_row.id = profile.user_id
+       WHERE profile.user_id = $1 AND user_row.status <> 'suspended'`,
+      [req.params.userId],
+    );
+    if (!rows[0]?.avatar_key) {
+      return res.status(404).json({ message: "That profile photo is not available." });
+    }
+    const url = await getChatAttachmentUrl(rows[0].avatar_key, "image/webp");
+    res.set("Cache-Control", "private, no-store");
+    return res.redirect(302, url);
+  } catch (error) {
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    console.error("Load chat profile photo failed:", error.message);
+    return res.status(500).json({ message: "Unable to load that profile photo right now." });
+  }
+};
+
+export const listChatStatuses = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT status.id, status.user_id, user_row.name AS user_name,
+              (profile.avatar_key IS NOT NULL) AS has_avatar,
+              status.body, status.media_type, status.created_at, status.expires_at
+       FROM chat_statuses AS status
+       JOIN users AS user_row ON user_row.id = status.user_id
+       LEFT JOIN chat_profiles AS profile ON profile.user_id = status.user_id
+       WHERE status.expires_at > NOW() AND user_row.status <> 'suspended'
+       ORDER BY status.created_at DESC
+       LIMIT 200`,
+    );
+    return res.status(200).json({
+      statuses: rows.map((status) => ({
+        ...status,
+        mediaUrl: status.media_type
+          ? `/api/chat/statuses/${encodeURIComponent(status.id)}/media`
+          : null,
+      })),
+    });
+  } catch (error) {
+    console.error("Load chat statuses failed:", error.message);
+    return res.status(500).json({ message: "Unable to load community statuses right now." });
+  }
+};
+
+export const createChatStatus = async (req, res) => {
+  const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
+  if ((!body && !req.file) || body.length > 700) {
+    return res.status(400).json({ message: "Add status text up to 700 characters, or choose an image or video." });
+  }
+  let storedMedia;
+  try {
+    const pool = getPool();
+    if (req.file) {
+      storedMedia = await storeChatAttachment(req.file, `chat/statuses/${req.user.id}`);
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO chat_statuses (user_id, body, media_key, media_type, media_mime, media_size)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id, user_id, body, media_type, created_at, expires_at`,
+      [
+        req.user.id,
+        body,
+        storedMedia?.key ?? null,
+        storedMedia?.type ?? null,
+        storedMedia?.mimeType ?? null,
+        storedMedia?.size ?? null,
+      ],
+    );
+    return res.status(201).json({
+      status: {
+        ...rows[0],
+        mediaUrl: rows[0].media_type
+          ? `/api/chat/statuses/${encodeURIComponent(rows[0].id)}/media`
+          : null,
+      },
+    });
+  } catch (error) {
+    if (storedMedia) {
+      try {
+        await removeChatAttachment(storedMedia.key);
+      } catch (cleanupError) {
+        console.error("Clean up unsaved chat status media failed:", cleanupError.message);
+      }
+    }
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    if (error instanceof ChatAttachmentValidationError) {
+      return res.status(400).json({ message: error.message });
+    }
+    console.error("Create chat status failed:", error.message);
+    return res.status(500).json({ message: "Unable to publish your status right now." });
+  }
+};
+
+export const getChatStatusMedia = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT media_key, media_mime
+       FROM chat_statuses
+       WHERE id = $1 AND expires_at > NOW() AND media_key IS NOT NULL`,
+      [req.params.statusId],
+    );
+    if (!rows[0]) return res.status(404).json({ message: "That status media is not available." });
+    const url = await getChatAttachmentUrl(rows[0].media_key, rows[0].media_mime);
+    res.set("Cache-Control", "private, no-store");
+    return res.redirect(302, url);
+  } catch (error) {
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    console.error("Load chat status media failed:", error.message);
+    return res.status(500).json({ message: "Unable to load that status media right now." });
+  }
+};
+
+export const deleteChatStatus = async (req, res) => {
+  try {
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `UPDATE chat_statuses AS status
+       SET expires_at = NOW()
+       WHERE status.id = $1 AND status.user_id = $2
+       RETURNING status.media_key`,
+      [req.params.statusId, req.user.id],
+    );
+    if (!rows[0]) return res.status(404).json({ message: "That status is not available to delete." });
+    if (rows[0].media_key) await removeChatAttachment(rows[0].media_key);
+    await pool.query(
+      `DELETE FROM chat_statuses WHERE id = $1 AND user_id = $2`,
+      [req.params.statusId, req.user.id],
+    );
+    return res.status(200).json({ message: "Status deleted." });
+  } catch (error) {
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({ message: "Private chat media storage is not configured." });
+    }
+    console.error("Delete chat status failed:", error.message);
+    return res.status(500).json({ message: "Unable to delete that status right now." });
+  }
+};
+
+export const deleteChatMessage = async (req, res) => {
+  const pool = getPool();
+  let message;
+  try {
+    const { rows } = await pool.query(
+      `UPDATE chat_messages AS message
+       SET status = 'hidden'
+       FROM chat_conversations AS conversation
+       WHERE message.id = $1
+         AND message.sender_id = $2
+         AND message.conversation_id = conversation.id
+         AND (
+           conversation.kind = 'community'
+           OR conversation.participant_one_id = $2
+           OR conversation.participant_two_id = $2
+         )
+       RETURNING message.id, message.conversation_id, message.attachment_key`,
+      [req.params.messageId, req.user.id],
+    );
+    message = rows[0];
+    if (!message) return res.status(404).json({ message: "That message is not available to delete." });
+    await pool.query("SELECT pg_notify('chat_messages', $1)", [message.conversation_id]);
+    if (message.attachment_key) await removeChatAttachment(message.attachment_key);
+    await pool.query(
+      `DELETE FROM chat_messages
+       WHERE id = $1 AND sender_id = $2 AND status = 'hidden'`,
+      [message.id, req.user.id],
+    );
+    return res.status(200).json({ message: "Message deleted for everyone." });
+  } catch (error) {
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({
+        message: "The message is hidden, but its media could not be deleted. Try again after storage is available.",
+      });
+    }
+    console.error("Delete chat message failed:", error.message);
+    return res.status(500).json({
+      message: message
+        ? "The message is hidden, but could not be permanently deleted. Please try again."
+        : "Unable to delete that message right now.",
+    });
+  }
+};
+
 export const sendChatMessage = async (req, res) => {
   const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
   const parentMessageId = typeof req.body?.parentMessageId === "string"
     ? req.body.parentMessageId.trim()
     : null;
   if ((!body && !req.file) || body.length > 2000) {
-    return res.status(400).json({ message: "Send a message with up to 2,000 characters or attach an image or voice note." });
+    return res.status(400).json({ message: "Send a message with up to 2,000 characters or attach an image, video, or voice note." });
   }
   let storedAttachment;
   try {
@@ -542,7 +853,7 @@ export const sendChatMessage = async (req, res) => {
       return res.status(429).json({ message: "You’ve sent several messages recently. Please wait a moment before sending more." });
     }
     if (req.file) {
-      storedAttachment = await storeChatAttachment(req.file, conversation.id);
+      storedAttachment = await storeChatAttachment(req.file, `chat/${conversation.id}`);
     }
     const { rows } = await pool.query(
       `WITH sent AS (
@@ -557,10 +868,13 @@ export const sendChatMessage = async (req, res) => {
        SELECT sent.id, sent.body, sent.created_at, sent.sender_id,
               sent.parent_message_id, sent.attachment_type,
               sent.attachment_mime, sent.attachment_size,
-              sender.name AS sender_name,
-              pg_notify('chat_messages', sent.conversation_id) AS notified
+            0::int AS read_count,
+            sender.name AS sender_name,
+            (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar,
+            pg_notify('chat_messages', sent.conversation_id) AS notified
        FROM sent
-       JOIN users AS sender ON sender.id = sent.sender_id`,
+       JOIN users AS sender ON sender.id = sent.sender_id
+       LEFT JOIN chat_profiles AS sender_profile ON sender_profile.user_id = sender.id`,
       [
         conversation.id,
         req.user.id,

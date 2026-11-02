@@ -31,13 +31,13 @@ The public `/api/home/impact` endpoint returns aggregate counts only. Email, SMS
 
 ## Community chat
 
-Signed-in members can use `/chat` for the shared Community room and private one-to-one conversations. The API refreshes messages through polling and exposes member-name search without email or phone details. Members may report messages or accounts and block or unblock other members. Administrators can review chat reports, hide reported messages, or suspend reported accounts. Chat is not an emergency service; members are advised not to post contact details, addresses, or private medical information.
+Signed-in members can use `/chat` for the shared Community room and private one-to-one conversations. The API refreshes messages through polling and exposes member-name search without email or phone details. Members can upload private profile photos, post text/image/video statuses that expire after 24 hours, permanently delete their own messages for everyone, and see read receipts. Chat supports searchable standard Unicode emojis, JPEG/PNG/WebP images, MP4/WebM video, and browser-recorded voice notes; uploads are limited to 3 MB. Private media is only accessible to authenticated chat members through short-lived signed URLs. Members may report messages or accounts and block or unblock other members. Administrators can review chat reports, hide reported messages, or suspend reported accounts. Chat is not an emergency service; members are advised not to post contact details, addresses, or private medical information.
 
 ## Vercel API
 
 Set the Vercel project root to `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS`, and `ADMIN_EMAILS` as server-side project environment variables. `vercel.json` routes API paths through one dispatcher so nested Express endpoints work without exceeding Vercel's serverless-function limit. Health check: `/api/health`.
 
-Chat image and voice-note uploads require a dedicated private S3-compatible bucket. Cloudflare R2 is supported: create a bucket with public access disabled, then create an R2 API token limited to object read/write access for that bucket. Configure these variables on the API's Vercel project:
+Chat image, video, voice-note, profile-photo, and status uploads require a dedicated private S3-compatible bucket. Cloudflare R2 is supported: create a bucket with public access disabled, then create an R2 API token limited to object read/write access for that bucket. Configure these variables on the API's Vercel project:
 
 - `CHAT_MEDIA_BUCKET_NAME`: the R2 bucket name.
 - `AWS_REGION`: `auto`.
@@ -45,6 +45,6 @@ Chat image and voice-note uploads require a dedicated private S3-compatible buck
 - `CHAT_MEDIA_S3_FORCE_PATH_STYLE`: `false`.
 - `CHAT_MEDIA_ACCESS_KEY_ID` and `CHAT_MEDIA_SECRET_ACCESS_KEY`: the R2 token credentials, stored as Vercel secrets and never committed.
 
-The same service also works with AWS S3 or another S3-compatible provider. For AWS, use the bucket's region and an IAM role or bucket-scoped server-side credentials; leave the endpoint unset when using AWS S3. Keep the bucket private and do not reuse the public profile-image upload path. The API optimizes supported JPEG/PNG/WebP images to WebP, accepts voice-note formats supported by the browser recorder, and enforces a 3 MB attachment limit.
+The same service also works with AWS S3 or another S3-compatible provider. For AWS, use the bucket's region and an IAM role or bucket-scoped server-side credentials; leave the endpoint unset when using AWS S3. Keep the bucket private and do not reuse the public profile-image upload path. The API optimizes supported JPEG/PNG/WebP images to WebP, accepts MP4/WebM video and voice-note formats supported by the browser recorder, and enforces a 3 MB attachment limit.
 
 Startup applies additive schema changes for availability confirmation, request expiry, donor responses, safety reports, and chat. Deploy the API when shipping website changes that depend on these fields and routes.
