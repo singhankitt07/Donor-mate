@@ -250,6 +250,7 @@ if (!enabled) {
     assert.ok(conversationList.data.conversations.some((item) => item.id === "community"));
     const defaultChatPreferences = await call("/api/chat/preferences", { cookie: requesterCookie });
     assert.equal(defaultChatPreferences.data.theme, "rose");
+    assert.equal("showOnline" in defaultChatPreferences.data, false);
     const updatedChatTheme = await call("/api/chat/preferences", {
       method: "PATCH",
       cookie: requesterCookie,
@@ -264,6 +265,12 @@ if (!enabled) {
       body: { theme: "wallpaper-url" },
     });
     assert.equal(invalidChatTheme.response.status, 400);
+    const obsoletePresencePreference = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { showOnline: false },
+    });
+    assert.equal(obsoletePresencePreference.response.status, 400);
     const memberSearch = await call("/api/chat/users?q=Local%20Donor", { cookie: requesterCookie });
     assert.equal(memberSearch.response.status, 200, JSON.stringify(memberSearch.data));
     assert.equal(memberSearch.data.users[0].id, donorId);
@@ -275,6 +282,33 @@ if (!enabled) {
       body: { userId: donorId },
     });
     assert.equal(direct.response.status, 200, JSON.stringify(direct.data));
+    const requesterHeartbeat = await call("/api/chat/presence", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: {},
+    });
+    assert.equal(requesterHeartbeat.response.status, 200, JSON.stringify(requesterHeartbeat.data));
+    const donorHeartbeat = await call("/api/chat/presence", {
+      method: "POST",
+      cookie: donorCookie,
+      body: {},
+    });
+    assert.equal(donorHeartbeat.response.status, 200, JSON.stringify(donorHeartbeat.data));
+    const directPresence = await call("/api/chat/presence", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { conversationId: direct.data.conversationId, typing: false },
+    });
+    assert.equal(directPresence.response.status, 200, JSON.stringify(directPresence.data));
+    assert.equal(directPresence.data.otherOnline, true);
+    assert.ok(directPresence.data.otherLastSeenAt);
+    assert.equal(typeof directPresence.data.onlineCount, "number");
+    const invalidGlobalTyping = await call("/api/chat/presence", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { typing: true },
+    });
+    assert.equal(invalidGlobalTyping.response.status, 400);
     const unsupportedAttachment = new FormData();
     unsupportedAttachment.set("body", "Invalid attachment test");
     unsupportedAttachment.set(
@@ -480,6 +514,18 @@ if (!enabled) {
       body: { details: "Please review this member report for the test." },
     });
     assert.equal(userReport.response.status, 201, JSON.stringify(userReport.data));
+    const donorLogout = await call("/api/auth/logout", {
+      method: "POST",
+      cookie: donorCookie,
+    });
+    assert.equal(donorLogout.response.status, 200, JSON.stringify(donorLogout.data));
+    const offlinePresence = await call("/api/chat/presence", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { conversationId: direct.data.conversationId, typing: false },
+    });
+    assert.equal(offlinePresence.data.otherOnline, false);
+    assert.ok(offlinePresence.data.otherLastSeenAt);
 
     const chatReports = await call("/api/admin/overview", { cookie: adminCookie });
     const reportedMessage = chatReports.data.chatReports.find(

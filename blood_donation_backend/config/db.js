@@ -280,8 +280,12 @@ export const connectDB = async () => {
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
           conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
           typing_updated_at TIMESTAMPTZ,
-          last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          is_online BOOLEAN NOT NULL DEFAULT false
         );
+        ALTER TABLE chat_presence ALTER COLUMN conversation_id DROP NOT NULL;
+        ALTER TABLE chat_presence
+          ADD COLUMN IF NOT EXISTS is_online BOOLEAN NOT NULL DEFAULT false;
 
         CREATE TABLE IF NOT EXISTS chat_pinned_messages (
           conversation_id TEXT PRIMARY KEY REFERENCES chat_conversations(id) ON DELETE CASCADE,

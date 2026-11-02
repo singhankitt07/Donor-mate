@@ -31,6 +31,31 @@ export default function SiteHeader() {
     };
   }, [pathname]);
 
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    async function updatePresence() {
+      try {
+        await apiRequest("/api/chat/presence", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          if (active) setUser(null);
+          return;
+        }
+        console.error("Chat presence heartbeat failed:", error);
+      }
+    }
+    void updatePresence();
+    const interval = window.setInterval(() => void updatePresence(), 20000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [pathname, user]);
+
   const firstName = user?.name.trim().split(/\s+/)[0];
 
   return (

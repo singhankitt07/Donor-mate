@@ -251,7 +251,18 @@ export const getCurrentUser = async (req, res) => {
   }
 };
 
-export const logout = (req, res) => {
+export const logout = async (req, res) => {
+  try {
+    await getPool().query(
+      `UPDATE chat_presence
+       SET is_online = false, last_seen_at = NOW(), typing_updated_at = NULL
+       WHERE user_id = $1`,
+      [req.user.id],
+    );
+  } catch (error) {
+    console.error("Update chat presence on logout failed:", error.message);
+    return res.status(503).json({ message: "Unable to update chat presence before logging out." });
+  }
   const secure =
     req.secure || req.headers["x-forwarded-proto"] === "https";
   res.setHeader("Set-Cookie", expiredSessionCookie(secure));

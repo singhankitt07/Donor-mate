@@ -60,6 +60,7 @@ type ChatPresence = {
   onlineCount: number;
   typingMembers: string[];
   otherOnline: boolean;
+  otherLastSeenAt: string | null;
 };
 type ChatTheme = "rose" | "ocean" | "meadow" | "lavender" | "sunset";
 
@@ -75,6 +76,45 @@ const maxAttachmentBytes = 3 * 1024 * 1024;
 const messageEmojis = ["😀", "😂", "🥰", "🙏", "❤️", "👍", "🎉", "🩸", "✨", "🤗"];
 const quickReactions = ["❤️", "👍", "🙏", "🎉", "😊"];
 
+function formatLastSeen(value: string | null) {
+  if (!value) return "Last seen unavailable";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Last seen unavailable";
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return `Last seen today at ${time}`;
+  if (date.toDateString() === yesterday.toDateString()) return `Last seen yesterday at ${time}`;
+  return `Last seen ${date.toLocaleDateString([], { day: "numeric", month: "short" })} at ${time}`;
+}
+
+function MediaIcon({ kind }: { kind: "image" | "audio" | "notification" }) {
+  if (kind === "image") {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="3" y="4" width="18" height="16" rx="3" />
+        <circle cx="8.5" cy="9" r="1.5" />
+        <path d="m21 15-5-5L5 20" />
+      </svg>
+    );
+  }
+  if (kind === "audio") {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x="9" y="3" width="6" height="12" rx="3" />
+        <path d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8" />
+      </svg>
+    );
+  }
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+      <path d="M10 21h4" />
+    </svg>
+  );
+}
+
 export default function ChatPage() {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
@@ -89,14 +129,19 @@ export default function ChatPage() {
   const [messageSearch, setMessageSearch] = useState("");
   const [messageSearchResults, setMessageSearchResults] = useState<ChatMessage[]>([]);
   const [pinnedMessage, setPinnedMessage] = useState<Pick<ChatMessage, "id" | "body" | "sender_name"> | null>(null);
-  const [presence, setPresence] = useState<ChatPresence>({ onlineCount: 0, typingMembers: [], otherOnline: false });
-  const [showOnline, setShowOnline] = useState(true);
+  const [presence, setPresence] = useState<ChatPresence>({
+    onlineCount: 0,
+    typingMembers: [],
+    otherOnline: false,
+    otherLastSeenAt: null,
+  });
   const [chatTheme, setChatTheme] = useState<ChatTheme>("rose");
   const [selectedAttachment, setSelectedAttachment] = useState<File | null>(null);
   const [attachmentPreviewUrl, setAttachmentPreviewUrl] = useState("");
   const [recordingVoice, setRecordingVoice] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | "unsupported">("default");
+  const [notificationPromptOpen, setNotificationPromptOpen] = useState(false);
   const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
   const [reportDetails, setReportDetails] = useState("");
   const [error, setError] = useState("");
@@ -115,17 +160,45 @@ export default function ChatPage() {
   const activeConversationIdRef = useRef("");
   const typingRef = useRef(false);
   const typingTimeoutRef = useRef<number | null>(null);
-  const mutedConversationIdsRef = useRef(new Set<string>());
+  const notificationPermissionRef = useRef<NotificationPermission | "unsupported">("default");
+  const conversationSnapshotsRef = useRef(new Map<string, string | null>());
+  const conversationSnapshotReadyRef = useRef(false);
   const activeConversation = conversations.find((conversation) => conversation.id === activeId);
   const otherUserId = activeConversation?.kind === "direct"
     ? activeConversation.otherUserId
     : null;
-  mutedConversationIdsRef.current = new Set(
-    conversations.filter((conversation) => conversation.muted).map((conversation) => conversation.id),
-  );
-
   async function loadConversations() {
     const result = await apiRequest<{ conversations: Conversation[] }>("/api/chat/conversations");
+    const previousSnapshots = conversationSnapshotsRef.current;
+    if (
+      conversationSnapshotReadyRef.current &&
+      document.visibilityState === "hidden" &&
+      notificationPermissionRef.current === "granted"
+    ) {
+      for (const conversation of result.conversations) {
+        const previousLastMessageAt = previousSnapshots.get(conversation.id);
+        if (
+          previousLastMessageAt !== undefined &&
+          conversation.lastMessageAt &&
+          conversation.lastMessageAt !== previousLastMessageAt &&
+          conversation.unreadCount > 0 &&
+          !conversation.muted
+        ) {
+          try {
+            new Notification(conversation.name, {
+              body: conversation.lastMessage || "You have a new message.",
+              tag: `donor-mate-${conversation.id}-${conversation.lastMessageAt}`,
+            });
+          } catch (reason) {
+            setError(reason instanceof Error ? reason.message : "The desktop notification could not be shown.");
+          }
+        }
+      }
+    }
+    conversationSnapshotsRef.current = new Map(
+      result.conversations.map((conversation) => [conversation.id, conversation.lastMessageAt]),
+    );
+    conversationSnapshotReadyRef.current = true;
     setConversations(result.conversations);
     setActiveId((current) =>
       current && result.conversations.some((conversation) => conversation.id === current)
@@ -140,8 +213,7 @@ export default function ChatPage() {
   }
 
   async function loadChatPreferences() {
-    const result = await apiRequest<{ showOnline: boolean; theme: ChatTheme }>("/api/chat/preferences");
-    setShowOnline(result.showOnline);
+    const result = await apiRequest<{ theme: ChatTheme }>("/api/chat/preferences");
     setChatTheme(result.theme);
   }
 
@@ -169,14 +241,19 @@ export default function ChatPage() {
 
   useEffect(() => {
     function updateNotificationPermission() {
-      setNotificationPermission(
-        "Notification" in window ? Notification.permission : "unsupported",
-      );
+      const permission = "Notification" in window ? Notification.permission : "unsupported";
+      notificationPermissionRef.current = permission;
+      setNotificationPermission(permission);
     }
     updateNotificationPermission();
     window.addEventListener("focus", updateNotificationPermission);
     return () => window.removeEventListener("focus", updateNotificationPermission);
   }, []);
+
+  useEffect(() => {
+    if (user && notificationPermission === "default") setNotificationPromptOpen(true);
+    else setNotificationPromptOpen(false);
+  }, [notificationPermission, user]);
 
   useEffect(() => {
     if (!selectedAttachment || !selectedAttachment.type.startsWith("image/")) {
@@ -204,15 +281,19 @@ export default function ChatPage() {
     }
     setMessages([]);
     setLive(false);
-    setPresence({ onlineCount: 0, typingMembers: [], otherOnline: false });
+    setPresence({
+      onlineCount: 0,
+      typingMembers: [],
+      otherOnline: false,
+      otherLastSeenAt: null,
+    });
     setPinnedMessage(null);
     setMessageSearchResults([]);
     setReplyTarget(null);
     let active = true;
     let requestInProgress = false;
-    const knownMessageIds = new Set<string>();
     let lastMessageId: string | null = null;
-    async function refreshMessages(notify = false, forceFullRefresh = false) {
+    async function refreshMessages(forceFullRefresh = false) {
       if (requestInProgress) return;
       requestInProgress = true;
       try {
@@ -235,29 +316,6 @@ export default function ChatPage() {
               ? current
               : result.pinnedMessage,
           );
-          if (
-            notify &&
-            document.visibilityState === "hidden" &&
-            !mutedConversationIdsRef.current.has(activeId) &&
-            "Notification" in window &&
-            Notification.permission === "granted"
-          ) {
-            const incoming = result.messages.find(
-              (message) => !knownMessageIds.has(message.id) && message.sender_id !== user?._id,
-            );
-            if (incoming) {
-              try {
-                new Notification(incoming.sender_name, {
-                  body: incoming.body.slice(0, 140) ||
-                    (incoming.attachment_type === "image" ? "Shared an image" : "Sent a voice note"),
-                  tag: `donor-mate-${incoming.id}`,
-                });
-              } catch (reason) {
-                setError(reason instanceof Error ? reason.message : "The desktop notification could not be shown.");
-              }
-            }
-          }
-          for (const message of result.messages) knownMessageIds.add(message.id);
           if (result.messages.length < 100 && result.latestMessageId) {
             lastMessageId = result.latestMessageId;
           }
@@ -303,10 +361,10 @@ export default function ChatPage() {
 
     void refreshMessages();
     const fallbackInterval = window.setInterval(() => {
-      void refreshMessages(document.visibilityState === "hidden");
+      void refreshMessages();
     }, 3000);
     const fullRefreshInterval = window.setInterval(() => {
-      void refreshMessages(document.visibilityState === "hidden", true);
+      void refreshMessages(true);
     }, 15000);
     return () => {
       active = false;
@@ -346,7 +404,7 @@ export default function ChatPage() {
       void loadConversations().catch((reason: unknown) => {
         setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
       });
-    }, 20000);
+    }, 8000);
     return () => window.clearInterval(interval);
   }, []);
 
@@ -376,19 +434,6 @@ export default function ChatPage() {
       await loadConversations();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Notification preference could not be saved.");
-    }
-  }
-
-  async function updatePresencePrivacy(show: boolean) {
-    setError("");
-    try {
-      await apiRequest("/api/chat/preferences", {
-        method: "PATCH",
-        body: JSON.stringify({ showOnline: show }),
-      });
-      setShowOnline(show);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Privacy preference could not be saved.");
     }
   }
 
@@ -487,6 +532,7 @@ export default function ChatPage() {
 
   async function enableBrowserNotifications() {
     if (!("Notification" in window)) {
+      notificationPermissionRef.current = "unsupported";
       setNotificationPermission("unsupported");
       setError("This browser does not support desktop notifications.");
       return;
@@ -495,11 +541,10 @@ export default function ChatPage() {
       const permission = Notification.permission === "default"
         ? await Notification.requestPermission()
         : Notification.permission;
+      notificationPermissionRef.current = permission;
       setNotificationPermission(permission);
+      setNotificationPromptOpen(false);
       if (permission === "granted") {
-        new Notification("Donor Mate notifications are on", {
-          body: "New chat messages can notify you while this browser tab is open.",
-        });
         setError("");
       } else if (permission === "denied") {
         setError("Desktop notifications are blocked. Allow them for Donor Mate in your browser site settings.");
@@ -813,31 +858,14 @@ export default function ChatPage() {
                 ))}
               </div>
             </fieldset>
-            <label>
-              <input
-                type="checkbox"
-                checked={showOnline}
-                onChange={(event) => void updatePresencePrivacy(event.target.checked)}
-              />
-              Show me as online
-            </label>
-            <button type="button" onClick={() => void enableBrowserNotifications()}>
+            <small className="chat-notification-status" role="status">
               {notificationPermission === "granted"
-                ? "Test desktop notifications"
-                : notificationPermission === "denied"
-                  ? "Notifications blocked in browser settings"
-                  : notificationPermission === "unsupported"
-                    ? "Desktop notifications unavailable"
-                    : "Enable desktop notifications"}
-            </button>
-            <small role="status">
-              {notificationPermission === "granted"
-                ? "Notifications are enabled. Keep this chat open in a browser tab to receive new-message alerts."
+                ? "Message notifications are enabled when you are away from this tab."
                 : notificationPermission === "denied"
                   ? "Allow notifications for Donor Mate in your browser site settings."
                   : notificationPermission === "unsupported"
                     ? "This browser does not support desktop notifications."
-                    : "Allow notifications in your browser prompt to receive new-message alerts."}
+                    : "Choose whether to receive new-message notifications."}
             </small>
           </div>
           <details className="chat-rules">
@@ -907,10 +935,20 @@ export default function ChatPage() {
                 </span>
                 <span className="chat-panel-copy">
                   <b>{activeConversation.name}</b>
-                  <small>
+                  <small className="chat-presence-line">
+                    <i
+                      className={
+                        (activeConversation.kind === "community"
+                          ? presence.onlineCount > 0
+                          : presence.otherOnline)
+                          ? "chat-presence-online"
+                          : ""
+                      }
+                      aria-hidden="true"
+                    />
                     {activeConversation.kind === "community"
                       ? `${activeConversation.topic ?? "Community room"} · ${presence.onlineCount} online`
-                      : presence.otherOnline ? "Online now" : "Private conversation"}
+                      : presence.otherOnline ? "Online" : formatLastSeen(presence.otherLastSeenAt)}
                     {" · "}{live ? "Live" : "Reconnecting…"}
                   </small>
                 </span>
@@ -1118,7 +1156,7 @@ export default function ChatPage() {
                       // eslint-disable-next-line @next/next/no-img-element
                       <img src={attachmentPreviewUrl} alt="Selected image preview" />
                     )
-                    : <span aria-hidden="true">♫</span>}
+                    : <span className="chat-media-icon"><MediaIcon kind="audio" /></span>}
                   <span>
                     <b>{selectedAttachment.type.startsWith("image/") ? "Image ready" : "Voice note ready"}</b>
                     <small>{(selectedAttachment.size / 1024).toFixed(0)} KB</small>
@@ -1149,7 +1187,7 @@ export default function ChatPage() {
                     disabled={sending || recordingVoice}
                     onClick={() => imageInputRef.current?.click()}
                   >
-                    <span aria-hidden="true">▧</span> Image
+                    <span><MediaIcon kind="image" /></span> Image
                   </button>
                   <button
                     className={`chat-tool-button ${recordingVoice ? "chat-tool-recording" : ""}`}
@@ -1158,7 +1196,7 @@ export default function ChatPage() {
                     disabled={sending}
                     onClick={() => void toggleVoiceRecording()}
                   >
-                    <span aria-hidden="true">{recordingVoice ? "■" : "●"}</span>
+                    <span>{recordingVoice ? "■" : <MediaIcon kind="audio" />}</span>
                     {recordingVoice ? `Stop · ${recordingSeconds}s / 60s` : "Voice note"}
                   </button>
                 </div>
@@ -1199,6 +1237,39 @@ export default function ChatPage() {
           )}
         </section>
       </div>
+      {notificationPromptOpen && notificationPermission === "default" && (
+        <div className="chat-notification-backdrop">
+          <section
+            className="chat-notification-prompt"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="chat-notification-title"
+            aria-describedby="chat-notification-description"
+          >
+            <span className="chat-notification-icon"><MediaIcon kind="notification" /></span>
+            <h2 id="chat-notification-title">Stay in the loop?</h2>
+            <p id="chat-notification-description">
+              Get a browser notification when someone sends you a chat message, including photos and voice notes.
+            </p>
+            <div>
+              <button
+                className="button button-outline"
+                type="button"
+                onClick={() => setNotificationPromptOpen(false)}
+              >
+                Not now
+              </button>
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => void enableBrowserNotifications()}
+              >
+                Turn on notifications
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </section>
   );
 }

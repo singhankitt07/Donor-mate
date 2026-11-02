@@ -52,8 +52,8 @@ export const listChatConversations = async (req, res) => {
       `SELECT conversation.id, conversation.kind, conversation.name, conversation.topic,
               other.id AS other_user_id, other.name AS other_user_name,
               CASE
-                WHEN latest.attachment_type = 'image' THEN '📷 Image'
-                WHEN latest.attachment_type = 'audio' THEN '🎤 Voice note'
+                WHEN latest.attachment_type = 'image' THEN 'Image'
+                WHEN latest.attachment_type = 'audio' THEN 'Voice note'
                 ELSE latest.body
               END AS last_message,
               latest.created_at AS last_message_at,
@@ -168,16 +168,12 @@ export const getChatPreferences = async (req, res) => {
            WHERE user_id = $1
          ), '[]'::json) AS conversations,
          COALESCE((
-           SELECT show_online FROM chat_user_preferences WHERE user_id = $1
-         ), true) AS show_online,
-         COALESCE((
            SELECT theme FROM chat_user_preferences WHERE user_id = $1
          ), 'rose') AS theme`,
       [req.user.id],
     );
     return res.status(200).json({
       conversations: rows[0].conversations,
-      showOnline: rows[0].show_online,
       theme: rows[0].theme,
     });
   } catch (error) {
@@ -187,15 +183,14 @@ export const getChatPreferences = async (req, res) => {
 };
 
 export const updateChatPreferences = async (req, res) => {
-  const { conversationId, muted, showOnline, theme } = req.body ?? {};
+  const { conversationId, muted, theme } = req.body ?? {};
   if (
     (conversationId !== undefined &&
       (typeof conversationId !== "string" || typeof muted !== "boolean")) ||
-    (showOnline !== undefined && typeof showOnline !== "boolean") ||
     (theme !== undefined && (typeof theme !== "string" || !allowedChatThemes.has(theme))) ||
-    (conversationId === undefined && showOnline === undefined && theme === undefined)
+    (conversationId === undefined && theme === undefined)
   ) {
-    return res.status(400).json({ message: "Choose a valid chat notification or presence preference." });
+    return res.status(400).json({ message: "Choose a valid chat notification or appearance preference." });
   }
   try {
     const pool = getPool();
@@ -209,15 +204,14 @@ export const updateChatPreferences = async (req, res) => {
         [conversation.id, req.user.id, muted],
       );
     }
-    if (showOnline !== undefined || theme !== undefined) {
+    if (theme !== undefined) {
       await pool.query(
-        `INSERT INTO chat_user_preferences (user_id, show_online, theme)
-         VALUES ($1, COALESCE($2, true), COALESCE($3, 'rose'))
+        `INSERT INTO chat_user_preferences (user_id, theme)
+         VALUES ($1, $2)
          ON CONFLICT (user_id) DO UPDATE
-         SET show_online = COALESCE($2, chat_user_preferences.show_online),
-             theme = COALESCE($3, chat_user_preferences.theme),
+         SET theme = EXCLUDED.theme,
              updated_at = NOW()`,
-        [req.user.id, showOnline ?? null, theme ?? null],
+        [req.user.id, theme],
       );
     }
     return res.status(200).json({ message: "Chat preferences updated." });
@@ -229,43 +223,65 @@ export const updateChatPreferences = async (req, res) => {
 
 export const updateChatPresence = async (req, res) => {
   const conversationId = typeof req.body?.conversationId === "string"
-    ? req.body.conversationId
+    ? req.body.conversationId.trim()
     : "";
+  if (
+    (req.body?.conversationId !== undefined && !conversationId) ||
+    (req.body?.typing !== undefined && typeof req.body.typing !== "boolean") ||
+    (req.body?.typing === true && !conversationId)
+  ) {
+    return res.status(400).json({ message: "Choose a valid chat presence update." });
+  }
   const typing = req.body?.typing === true;
   try {
     const pool = getPool();
-    const conversation = await findConversationForUser(pool, conversationId, req.user.id);
-    if (!conversation) return res.status(404).json({ message: "Conversation not found." });
+    const conversation = conversationId
+      ? await findConversationForUser(pool, conversationId, req.user.id)
+      : null;
+    if (conversationId && !conversation) {
+      return res.status(404).json({ message: "Conversation not found." });
+    }
     await pool.query(
-      `INSERT INTO chat_presence (user_id, conversation_id, typing_updated_at, last_seen_at)
-       VALUES ($1, $2, CASE WHEN $3 THEN NOW() ELSE NULL END, NOW())
+      `INSERT INTO chat_presence (
+         user_id, conversation_id, typing_updated_at, last_seen_at, is_online
+       )
+       VALUES ($1, $2, CASE WHEN $3 THEN NOW() ELSE NULL END, NOW(), true)
        ON CONFLICT (user_id) DO UPDATE
        SET conversation_id = EXCLUDED.conversation_id,
            typing_updated_at = CASE WHEN $3 THEN NOW() ELSE NULL END,
-           last_seen_at = NOW()`,
-      [req.user.id, conversation.id, typing],
+           last_seen_at = NOW(),
+           is_online = true`,
+      [req.user.id, conversation?.id ?? null, typing],
     );
+    if (!conversation) {
+      return res.status(200).json({
+        onlineCount: 0,
+        typingMembers: [],
+        otherOnline: false,
+        otherLastSeenAt: null,
+      });
+    }
     const { rows } = await pool.query(
-      `SELECT user_row.id, user_row.name,
-              presence.last_seen_at > NOW() - INTERVAL '60 seconds' AS online,
-              presence.typing_updated_at > NOW() - INTERVAL '8 seconds' AS typing
+      `SELECT user_row.id, user_row.name, presence.last_seen_at,
+              presence.is_online
+                AND presence.last_seen_at > NOW() - INTERVAL '60 seconds' AS online,
+              presence.conversation_id = $1
+                AND presence.typing_updated_at > NOW() - INTERVAL '8 seconds' AS typing
        FROM chat_presence AS presence
        JOIN users AS user_row ON user_row.id = presence.user_id
-       LEFT JOIN chat_user_preferences AS preferences ON preferences.user_id = user_row.id
-       WHERE presence.conversation_id = $1
-         AND presence.user_id <> $2
-         AND presence.last_seen_at > NOW() - INTERVAL '60 seconds'
-         AND COALESCE(preferences.show_online, true)
+       WHERE presence.user_id <> $2
          AND (user_row.status <> 'suspended')
          AND ($3 = 'community' OR presence.user_id = $4)
        ORDER BY user_row.name
        LIMIT 50`,
       [conversation.id, req.user.id, conversation.kind, conversation.other_user_id],
     );
+    const otherMember = rows.find((member) => member.id === conversation.other_user_id);
     return res.status(200).json({
-      onlineCount: rows.filter((member) => member.online).length,
+      onlineCount: 1 + rows.filter((member) => member.online).length,
       typingMembers: rows.filter((member) => member.typing).map((member) => member.name),
-      otherOnline: rows.some((member) => member.online),
+      otherOnline: otherMember?.online ?? false,
+      otherLastSeenAt: otherMember?.last_seen_at ?? null,
     });
   } catch (error) {
     console.error("Update chat presence failed:", error.message);
