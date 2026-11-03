@@ -10,6 +10,7 @@ import {
   getChatProfileAvatar,
   getChatMessages,
   getChatPreferences,
+  getCommunityChatSummary,
   getChatStatusMedia,
   listChatStatuses,
   listBlockedChatUsers,
@@ -39,6 +40,7 @@ const router = express.Router();
 router.use(requireAuth);
 router.get("/events", streamChatEvents);
 router.get("/messages/search", searchChatMessages);
+router.get("/community/summary", getCommunityChatSummary);
 router.get("/preferences", getChatPreferences);
 router.patch("/preferences", updateChatPreferences);
 router.get("/profile", getChatProfile);

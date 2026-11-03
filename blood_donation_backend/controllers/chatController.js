@@ -205,6 +205,31 @@ export const listChatConversations = async (req, res) => {
   }
 };
 
+export const getCommunityChatSummary = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM users WHERE status <> 'suspended') AS total_members,
+         (SELECT COUNT(*)::int
+          FROM chat_presence
+          WHERE is_online = true
+            AND last_seen_at > NOW() - INTERVAL '60 seconds') AS online_members,
+         (SELECT COUNT(*)::int FROM chat_conversations WHERE kind = 'community') AS community_rooms`,
+    );
+    const summary = rows[0] ?? {};
+    return res.status(200).json({
+      summary: {
+        totalMembers: Number(summary.total_members ?? 0),
+        onlineMembers: Number(summary.online_members ?? 0),
+        communityRooms: Number(summary.community_rooms ?? 0),
+      },
+    });
+  } catch (error) {
+    console.error("Load chat community summary failed:", error.message);
+    return res.status(500).json({ message: "Unable to load community activity right now." });
+  }
+};
+
 export const searchChatMessages = async (req, res) => {
   const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
   const conversationId = typeof req.query.conversationId === "string"

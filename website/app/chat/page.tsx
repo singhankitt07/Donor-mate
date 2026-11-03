@@ -85,6 +85,11 @@ type ChatPresence = {
   otherLastSeenAt: string | null;
 };
 type ChatTheme = "rose" | "ocean" | "meadow" | "lavender" | "sunset";
+type CommunitySummary = {
+  totalMembers: number;
+  onlineMembers: number;
+  communityRooms: number;
+};
 
 const chatThemes: { id: ChatTheme; label: string }[] = [
   { id: "rose", label: "Rose" },
@@ -105,6 +110,14 @@ const communityChannels: { id: CommunityChannel; label: string; description: str
   { id: "stories", label: "Stories", description: "Donor wins and community wins" },
   { id: "mods", label: "Moderators", description: "Official updates and safety" },
 ];
+
+const communityChannelConversationIds: Record<CommunityChannel, string> = {
+  general: "community",
+  questions: "community-questions",
+  events: "community-wellness",
+  stories: "community-donors",
+  mods: "community-local",
+};
 
 const communityAnnouncements = [
   { title: "Weekend blood drive", detail: "Volunteers are needed at the East Campus drive on Saturday at 9:00 AM." },
@@ -201,6 +214,11 @@ export default function ChatPage() {
   });
   const [chatTheme, setChatTheme] = useState<ChatTheme>("rose");
   const [selectedCommunityChannel, setSelectedCommunityChannel] = useState<CommunityChannel>("general");
+  const [communitySummary, setCommunitySummary] = useState<CommunitySummary>({
+    totalMembers: 0,
+    onlineMembers: 0,
+    communityRooms: 0,
+  });
   const [profileAvatarUrl, setProfileAvatarUrl] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<ChatStatus[]>([]);
   const [statusBody, setStatusBody] = useState("");
@@ -239,6 +257,14 @@ export default function ChatPage() {
   const otherUserId = activeConversation?.kind === "direct"
     ? activeConversation.otherUserId
     : null;
+
+  useEffect(() => {
+    if (!activeConversation || activeConversation.kind !== "community") return;
+    const nextChannel = (Object.entries(communityChannelConversationIds)
+      .find(([, conversationId]) => conversationId === activeConversation.id)?.[0] ?? "general") as CommunityChannel;
+    setSelectedCommunityChannel((current) => (current === nextChannel ? current : nextChannel));
+  }, [activeConversation?.id, activeConversation?.kind]);
+
   async function loadConversations() {
     const result = await apiRequest<{ conversations: Conversation[] }>("/api/chat/conversations");
     const previousSnapshots = conversationSnapshotsRef.current;
@@ -299,6 +325,11 @@ export default function ChatPage() {
     setChatTheme(result.theme);
   }
 
+  async function loadCommunitySummary() {
+    const result = await apiRequest<{ summary: CommunitySummary }>("/api/chat/community/summary");
+    setCommunitySummary(result.summary);
+  }
+
   useEffect(() => {
     let active = true;
     async function initialize() {
@@ -308,6 +339,7 @@ export default function ChatPage() {
         setUser(profile.user);
         await Promise.all([
           loadConversations(),
+          loadCommunitySummary(),
           loadBlockedUsers(),
           loadChatPreferences(),
           loadChatProfile(),
@@ -346,8 +378,11 @@ export default function ChatPage() {
   useEffect(() => {
     if (!user) return;
     const interval = window.setInterval(() => {
-      void loadChatStatuses().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "Community statuses could not be refreshed.");
+      void Promise.all([
+        loadChatStatuses(),
+        loadCommunitySummary(),
+      ]).catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Community activity could not be refreshed.");
       });
     }, 30_000);
     return () => window.clearInterval(interval);
@@ -1370,7 +1405,10 @@ export default function ChatPage() {
                       role="tab"
                       aria-selected={selectedCommunityChannel === channel.id}
                       className={selectedCommunityChannel === channel.id ? "chat-channel-button active" : "chat-channel-button"}
-                      onClick={() => setSelectedCommunityChannel(channel.id)}
+                      onClick={() => {
+                        setSelectedCommunityChannel(channel.id);
+                        setActiveId(communityChannelConversationIds[channel.id]);
+                      }}
                     >
                       <span>{channel.label}</span>
                       <small>{channel.description}</small>
@@ -1382,13 +1420,17 @@ export default function ChatPage() {
                 <div className="chat-community-overview">
                   <div className="chat-community-card">
                     <span className="chat-community-card-label">Community pulse</span>
-                    <b>46 members online</b>
-                    <small>Across volunteer, donor, and moderator conversations</small>
+                    <b>{communitySummary.onlineMembers} members online</b>
+                    <small>
+                      {communitySummary.totalMembers > 0
+                        ? `${communitySummary.totalMembers} total members across community rooms`
+                        : "Across volunteer, donor, and moderator conversations"}
+                    </small>
                   </div>
                   <div className="chat-community-card">
-                    <span className="chat-community-card-label">Next event</span>
-                    <b>Saturday donor orientation</b>
-                    <small>9:00 AM · Community center hall</small>
+                    <span className="chat-community-card-label">Community rooms</span>
+                    <b>{communitySummary.communityRooms} active rooms</b>
+                    <small>Updated from the live chat data</small>
                   </div>
                 </div>
               )}
