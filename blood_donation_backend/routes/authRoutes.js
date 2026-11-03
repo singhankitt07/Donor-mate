@@ -4,6 +4,7 @@ import {
   getUserById,
   login,
   logout,
+  deleteAccount,
   signup,
   updateProfile,
 } from "../controllers/authController.js";
@@ -19,6 +20,7 @@ router.post("/login", requireAllowedOrigin, login);
 router.post("/logout", requireAuth, logout);
 router.get("/me", requireAuth, getCurrentUser);
 router.patch("/me/profile", requireAuth, updateProfile);
+router.delete("/me", requireAuth, deleteAccount);
 router.get("/getuser/:userId", requireAuth, getUserById);
 
 export default router;

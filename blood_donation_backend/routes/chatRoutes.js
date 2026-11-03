@@ -1,6 +1,8 @@
 import express from "express";
 import {
   blockChatUser,
+  createChatCommunity,
+  createChatGroup,
   createDirectConversation,
   createChatStatus,
   deleteChatMessage,
@@ -8,6 +10,7 @@ import {
   getChatMedia,
   getChatProfile,
   getChatProfileAvatar,
+  getChatStorageUsage,
   getChatMessages,
   getChatPreferences,
   getCommunityChatSummary,
@@ -44,6 +47,7 @@ router.get("/community/summary", getCommunityChatSummary);
 router.get("/preferences", getChatPreferences);
 router.patch("/preferences", updateChatPreferences);
 router.get("/profile", getChatProfile);
+router.get("/storage", getChatStorageUsage);
 router.post("/profile/avatar", parseChatProfilePhoto, updateChatProfileAvatar);
 router.get("/users/:userId/avatar", getChatProfileAvatar);
 router.get("/statuses", listChatStatuses);
@@ -58,6 +62,8 @@ router.post("/blocks", blockChatUser);
 router.delete("/blocks/:userId", unblockChatUser);
 router.get("/conversations", listChatConversations);
 router.post("/conversations", createDirectConversation);
+router.post("/groups", createChatGroup);
+router.post("/communities", createChatCommunity);
 router.get("/conversations/:conversationId/messages", getChatMessages);
 router.post(
   "/conversations/:conversationId/messages",

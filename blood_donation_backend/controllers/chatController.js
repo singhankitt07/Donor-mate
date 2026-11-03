@@ -8,9 +8,27 @@ import {
   storeChatAttachment,
 } from "../services/chatMedia.js";
 
-const messageLimit = 100;
+const messageLimit = 50;
+const receiptBatchLimit = 100;
 const allowedReactions = new Set(["❤️", "👍", "🙏", "🎉", "😊"]);
 const allowedChatThemes = new Set(["rose", "ocean", "meadow", "lavender", "sunset"]);
+const allowedAppearanceModes = new Set(["light", "dark", "system"]);
+const allowedUserSettings = new Set([
+  "about",
+  "profilePhotoVisibility",
+  "aboutVisibility",
+  "wallpaper",
+  "fontSize",
+  "enterIsSend",
+  "autoDownloadMedia",
+  "messageNotifications",
+  "notificationSound",
+  "groupNotifications",
+]);
+const allowedVisibility = new Set(["everyone", "nobody"]);
+const allowedWallpapers = new Set(["default", "warm", "calm", "mint"]);
+const allowedFontSizes = new Set(["small", "medium", "large"]);
+const allowedAutoDownloadModes = new Set(["never", "wifi", "always"]);
 
 const refreshMessageReceiptState = async (pool, messageIds) => {
   if (!messageIds.length) return;
@@ -21,17 +39,28 @@ const refreshMessageReceiptState = async (pool, messageIds) => {
               COUNT(*) FILTER (
                 WHERE delivery_status IN ('delivered', 'read')
               )::int AS delivered_count,
-              COUNT(*) FILTER (WHERE delivery_status = 'read')::int AS read_count,
+              COUNT(*) FILTER (
+                WHERE delivery_status = 'read'
+                  AND COALESCE(preferences.read_receipts_enabled, true)
+              )::int AS read_count,
+              COUNT(*) FILTER (
+                WHERE COALESCE(preferences.read_receipts_enabled, true)
+              )::int AS read_recipient_count,
               MAX(delivered_at) AS delivered_at,
-              MAX(read_at) AS read_at
-       FROM chat_message_receipts
+              MAX(read_at) FILTER (
+                WHERE COALESCE(preferences.read_receipts_enabled, true)
+              ) AS read_at
+       FROM chat_message_receipts AS receipt
+       LEFT JOIN chat_user_preferences AS preferences
+         ON preferences.user_id = receipt.user_id
        WHERE message_id = ANY($1::text[])
        GROUP BY message_id
      ),
      next_states AS (
        SELECT message_id,
               CASE
-                WHEN recipient_count > 0 AND read_count = recipient_count THEN 'read'
+                WHEN read_recipient_count > 0
+                  AND read_count = read_recipient_count THEN 'read'
                 WHEN recipient_count > 0 AND delivered_count = recipient_count THEN 'delivered'
                 ELSE 'sent'
               END AS delivery_status,
@@ -41,10 +70,9 @@ const refreshMessageReceiptState = async (pool, messageIds) => {
      )
      UPDATE chat_messages AS message
      SET delivery_status = CASE
-           WHEN message.delivery_status = 'read' OR next_states.delivery_status = 'read'
-             THEN 'read'
-           WHEN message.delivery_status = 'delivered' OR next_states.delivery_status = 'delivered'
-             THEN 'delivered'
+           WHEN next_states.delivery_status = 'read' THEN 'read'
+           WHEN message.delivery_status = 'delivered'
+             OR next_states.delivery_status = 'delivered' THEN 'delivered'
            ELSE 'sent'
          END,
          delivered_at = CASE
@@ -54,9 +82,8 @@ const refreshMessageReceiptState = async (pool, messageIds) => {
            ELSE NULL
          END,
          read_at = CASE
-           WHEN message.read_at IS NOT NULL THEN message.read_at
            WHEN next_states.delivery_status = 'read'
-             THEN COALESCE(next_states.read_at, NOW())
+             THEN COALESCE(next_states.read_at, message.read_at, NOW())
            ELSE NULL
          END
      FROM next_states
@@ -107,7 +134,15 @@ const findConversationForUser = async (pool, conversationId, userId) => {
          conversation.kind = 'community'
          OR conversation.participant_one_id = $2
          OR conversation.participant_two_id = $2
-       )
+          OR (
+            conversation.kind = 'group'
+            AND EXISTS (
+              SELECT 1 FROM chat_conversation_members AS member
+              WHERE member.conversation_id = conversation.id
+                AND member.user_id = $2
+            )
+          )
+        )
        AND (
          conversation.kind = 'community'
          OR NOT EXISTS (
@@ -130,8 +165,11 @@ export const listChatConversations = async (req, res) => {
   try {
     const { rows } = await getPool().query(
       `SELECT conversation.id, conversation.kind, conversation.name, conversation.topic,
+             conversation.icon,
               other.id AS other_user_id, other.name AS other_user_name,
-              (other_profile.avatar_key IS NOT NULL) AS other_has_avatar,
+             (other_profile.avatar_key IS NOT NULL
+               AND COALESCE(other_preferences.settings->>'profilePhotoVisibility', 'everyone') <> 'nobody'
+             ) AS other_has_avatar,
               CASE
                 WHEN latest.attachment_type = 'image' THEN 'Image'
                 WHEN latest.attachment_type = 'audio' THEN 'Voice note'
@@ -160,6 +198,7 @@ export const listChatConversations = async (req, res) => {
           ELSE conversation.participant_one_id
         END
        LEFT JOIN chat_profiles AS other_profile ON other_profile.user_id = other.id
+       LEFT JOIN chat_user_preferences AS other_preferences ON other_preferences.user_id = other.id
        LEFT JOIN chat_conversation_reads AS reads
          ON reads.conversation_id = conversation.id AND reads.user_id = $1
        LEFT JOIN chat_conversation_preferences AS preferences
@@ -172,6 +211,13 @@ export const listChatConversations = async (req, res) => {
          LIMIT 1
        ) AS latest ON true
        WHERE conversation.kind = 'community'
+          OR (
+            conversation.kind = 'group'
+            AND EXISTS (
+              SELECT 1 FROM chat_conversation_members AS member
+              WHERE member.conversation_id = conversation.id AND member.user_id = $1
+            )
+          )
           OR (
             conversation.kind = 'direct'
             AND (conversation.participant_one_id = $1 OR conversation.participant_two_id = $1)
@@ -189,7 +235,8 @@ export const listChatConversations = async (req, res) => {
       conversations: rows.map((conversation) => ({
         id: conversation.id,
         kind: conversation.kind,
-        name: conversation.kind === "community" ? conversation.name : conversation.other_user_name,
+        name: conversation.kind === "direct" ? conversation.other_user_name : conversation.name,
+        icon: conversation.icon,
         topic: conversation.topic,
         muted: conversation.muted,
         otherUserId: conversation.other_user_id,
@@ -278,12 +325,28 @@ export const getChatPreferences = async (req, res) => {
          ), '[]'::json) AS conversations,
          COALESCE((
            SELECT theme FROM chat_user_preferences WHERE user_id = $1
-         ), 'rose') AS theme`,
+         ), 'rose') AS theme,
+         COALESCE((
+           SELECT read_receipts_enabled FROM chat_user_preferences WHERE user_id = $1
+         ), true) AS read_receipts_enabled,
+         COALESCE((
+           SELECT appearance_mode FROM chat_user_preferences WHERE user_id = $1
+         ), 'system') AS appearance_mode,
+         COALESCE((
+           SELECT show_online FROM chat_user_preferences WHERE user_id = $1
+         ), true) AS show_online,
+         COALESCE((
+           SELECT settings FROM chat_user_preferences WHERE user_id = $1
+         ), '{}'::jsonb) AS settings`,
       [req.user.id],
     );
     return res.status(200).json({
       conversations: rows[0].conversations,
       theme: rows[0].theme,
+      readReceiptsEnabled: rows[0].read_receipts_enabled,
+      appearanceMode: rows[0].appearance_mode,
+      showOnline: rows[0].show_online,
+      settings: rows[0].settings,
     });
   } catch (error) {
     console.error("Load chat preferences failed:", error.message);
@@ -292,12 +355,48 @@ export const getChatPreferences = async (req, res) => {
 };
 
 export const updateChatPreferences = async (req, res) => {
-  const { conversationId, muted, theme } = req.body ?? {};
+  const {
+    conversationId,
+    muted,
+    theme,
+    readReceiptsEnabled,
+    appearanceMode,
+    showOnline,
+    settings,
+  } = req.body ?? {};
+  const settingsEntries = settings && typeof settings === "object" && !Array.isArray(settings)
+    ? Object.entries(settings)
+    : [];
+  const settingsInvalid =
+    settings !== undefined &&
+    (settings === null ||
+      typeof settings !== "object" ||
+      Array.isArray(settings) ||
+      settingsEntries.some(([key, value]) => {
+        if (!allowedUserSettings.has(key)) return true;
+        if (key === "about") return typeof value !== "string" || value.length > 300;
+        if (key === "profilePhotoVisibility" || key === "aboutVisibility") {
+          return typeof value !== "string" || !allowedVisibility.has(value);
+        }
+        if (key === "wallpaper") return typeof value !== "string" || !allowedWallpapers.has(value);
+        if (key === "fontSize") return typeof value !== "string" || !allowedFontSizes.has(value);
+        if (key === "autoDownloadMedia") {
+          return typeof value !== "string" || !allowedAutoDownloadModes.has(value);
+        }
+        return typeof value !== "boolean";
+      }));
   if (
     (conversationId !== undefined &&
       (typeof conversationId !== "string" || typeof muted !== "boolean")) ||
     (theme !== undefined && (typeof theme !== "string" || !allowedChatThemes.has(theme))) ||
-    (conversationId === undefined && theme === undefined)
+    (readReceiptsEnabled !== undefined && typeof readReceiptsEnabled !== "boolean") ||
+    (appearanceMode !== undefined &&
+      (typeof appearanceMode !== "string" || !allowedAppearanceModes.has(appearanceMode))) ||
+    (showOnline !== undefined && typeof showOnline !== "boolean") ||
+    settingsInvalid ||
+    (conversationId === undefined && theme === undefined &&
+      readReceiptsEnabled === undefined && appearanceMode === undefined &&
+      showOnline === undefined && settings === undefined)
   ) {
     return res.status(400).json({ message: "Choose a valid chat notification or appearance preference." });
   }
@@ -321,6 +420,39 @@ export const updateChatPreferences = async (req, res) => {
          SET theme = EXCLUDED.theme,
              updated_at = NOW()`,
         [req.user.id, theme],
+      );
+    }
+    if (readReceiptsEnabled !== undefined || appearanceMode !== undefined) {
+      await pool.query(
+        `INSERT INTO chat_user_preferences (
+           user_id, read_receipts_enabled, appearance_mode
+         )
+         VALUES ($1, COALESCE($2, true), COALESCE($3, 'system'))
+         ON CONFLICT (user_id) DO UPDATE
+         SET read_receipts_enabled = COALESCE($2, chat_user_preferences.read_receipts_enabled),
+             appearance_mode = COALESCE($3, chat_user_preferences.appearance_mode),
+             updated_at = NOW()`,
+        [req.user.id, readReceiptsEnabled ?? null, appearanceMode ?? null],
+      );
+      if (readReceiptsEnabled === false) {
+        const { rows } = await pool.query(
+          `SELECT message_id
+           FROM chat_message_receipts
+           WHERE user_id = $1 AND delivery_status = 'read'`,
+          [req.user.id],
+        );
+        await refreshMessageReceiptState(pool, rows.map((row) => row.message_id));
+      }
+    }
+    if (showOnline !== undefined || settings !== undefined) {
+      await pool.query(
+        `INSERT INTO chat_user_preferences (user_id, show_online, settings)
+         VALUES ($1, COALESCE($2, true), COALESCE($3::jsonb, '{}'::jsonb))
+         ON CONFLICT (user_id) DO UPDATE
+         SET show_online = COALESCE($2, chat_user_preferences.show_online),
+             settings = chat_user_preferences.settings || COALESCE($3::jsonb, '{}'::jsonb),
+             updated_at = NOW()`,
+        [req.user.id, showOnline ?? null, settings === undefined ? null : JSON.stringify(settings)],
       );
     }
     return res.status(200).json({ message: "Chat preferences updated." });
@@ -378,9 +510,21 @@ export const updateChatPresence = async (req, res) => {
                 AND presence.typing_updated_at > NOW() - INTERVAL '8 seconds' AS typing
        FROM chat_presence AS presence
        JOIN users AS user_row ON user_row.id = presence.user_id
+       LEFT JOIN chat_user_preferences AS preferences ON preferences.user_id = presence.user_id
        WHERE presence.user_id <> $2
          AND (user_row.status <> 'suspended')
-         AND ($3 = 'community' OR presence.user_id = $4)
+         AND COALESCE(preferences.show_online, true)
+         AND (
+           $3 = 'community'
+           OR presence.user_id = $4
+           OR (
+             $3 = 'group'
+             AND EXISTS (
+               SELECT 1 FROM chat_conversation_members AS member
+               WHERE member.conversation_id = $1 AND member.user_id = presence.user_id
+             )
+           )
+         )
        ORDER BY user_row.name
        LIMIT 50`,
       [conversation.id, req.user.id, conversation.kind, conversation.other_user_id],
@@ -405,8 +549,14 @@ export const searchChatUsers = async (req, res) => {
   }
   try {
     const { rows } = await getPool().query(
-      `SELECT id, name, user_type
+      `SELECT target.id, target.name, target.user_type,
+              CASE
+                WHEN COALESCE(preferences.settings->>'aboutVisibility', 'everyone') = 'everyone'
+                  THEN preferences.settings->>'about'
+                ELSE NULL
+              END AS about
        FROM users AS target
+       LEFT JOIN chat_user_preferences AS preferences ON preferences.user_id = target.id
        WHERE target.id <> $1
          AND target.status <> 'suspended'
          AND target.name ILIKE $2
@@ -475,9 +625,105 @@ export const createDirectConversation = async (req, res) => {
   }
 };
 
+export const createChatGroup = async (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const topic = typeof req.body?.description === "string"
+    ? req.body.description.trim()
+    : "";
+  const icon = typeof req.body?.icon === "string" ? req.body.icon.trim() : "";
+  const memberIds = Array.isArray(req.body?.memberIds)
+    ? [...new Set(req.body.memberIds)]
+    : [];
+  if (
+    name.length < 2 ||
+    name.length > 60 ||
+    topic.length > 500 ||
+    icon.length > 16 ||
+    memberIds.length < 1 ||
+    memberIds.length > 49 ||
+    memberIds.some((id) => typeof id !== "string" || !id || id.length > 200 || id === req.user.id)
+  ) {
+    return res.status(400).json({ message: "Add a group name and choose 1 to 49 members." });
+  }
+
+  let client;
+  try {
+    const pool = getPool();
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const { rows: eligibleMembers } = await client.query(
+      `SELECT target.id
+       FROM users AS target
+       WHERE target.id = ANY($1::text[])
+         AND target.status <> 'suspended'
+         AND NOT EXISTS (
+           SELECT 1 FROM chat_blocks
+           WHERE (user_id = $2 AND blocked_user_id = target.id)
+              OR (user_id = target.id AND blocked_user_id = $2)
+         )`,
+      [memberIds, req.user.id],
+    );
+    if (eligibleMembers.length !== memberIds.length) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({ message: "One or more selected members are unavailable." });
+    }
+    const { rows } = await client.query(
+      `INSERT INTO chat_conversations (kind, name, topic, icon, created_by)
+       VALUES ('group', $1, $2, NULLIF($3, ''), $4)
+       RETURNING id`,
+      [name, topic || null, icon, req.user.id],
+    );
+    const conversationId = rows[0]?.id;
+    if (!conversationId) throw new Error("Chat group insert did not return an id.");
+    await client.query(
+      `INSERT INTO chat_conversation_members (conversation_id, user_id, role)
+       SELECT $1, member_id, CASE WHEN member_id = $2 THEN 'admin' ELSE 'member' END
+       FROM unnest($3::text[]) AS selected(member_id)`,
+      [conversationId, req.user.id, [req.user.id, ...memberIds]],
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({ conversationId });
+  } catch (error) {
+    if (client) await client.query("ROLLBACK");
+    console.error("Create chat group failed:", error.message);
+    return res.status(500).json({ message: "Unable to create that group right now." });
+  } finally {
+    client?.release();
+  }
+};
+
+export const createChatCommunity = async (req, res) => {
+  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const topic = typeof req.body?.description === "string"
+    ? req.body.description.trim()
+    : "";
+  const icon = typeof req.body?.icon === "string" ? req.body.icon.trim() : "";
+  if (name.length < 2 || name.length > 60 || topic.length > 500 || icon.length > 16) {
+    return res.status(400).json({ message: "Enter a community name and a description under 500 characters." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `INSERT INTO chat_conversations (kind, name, topic, icon, created_by)
+       VALUES ('community', $1, $2, NULLIF($3, ''), $4)
+       RETURNING id`,
+      [name, topic || null, icon, req.user.id],
+    );
+    if (!rows[0]) throw new Error("Community insert did not return an id.");
+    return res.status(201).json({ conversationId: rows[0].id });
+  } catch (error) {
+    console.error("Create community failed:", error.message);
+    return res.status(500).json({ message: "Unable to create that community right now." });
+  }
+};
+
 export const getChatMessages = async (req, res) => {
   const afterMessageId = typeof req.query.after === "string" ? req.query.after : null;
-  if (afterMessageId && afterMessageId.length > 200) {
+  const beforeMessageId = typeof req.query.before === "string" ? req.query.before : null;
+  if (
+    (afterMessageId && afterMessageId.length > 200) ||
+    (beforeMessageId && beforeMessageId.length > 200) ||
+    (afterMessageId && beforeMessageId)
+  ) {
     return res.status(400).json({ message: "The message cursor is invalid." });
   }
   try {
@@ -487,7 +733,9 @@ export const getChatMessages = async (req, res) => {
       return res.status(404).json({ message: "Conversation not found." });
     }
 
-    const messageOrder = afterMessageId
+    const cursorMessageId = afterMessageId ?? beforeMessageId;
+    const cursorDirection = beforeMessageId ? "before" : "after";
+    const messageOrder = cursorMessageId && !beforeMessageId
       ? "message.created_at ASC, message.id ASC"
       : "message.created_at DESC, message.id DESC";
     const { rows: [result] } = await pool.query(
@@ -499,7 +747,10 @@ export const getChatMessages = async (req, res) => {
        selected_messages AS (
          SELECT message.id, message.body, message.created_at, message.sender_id,
                 message.parent_message_id, sender.name AS sender_name,
-                (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar,
+                (sender_profile.avatar_key IS NOT NULL
+                  AND (sender.id = $2
+                    OR COALESCE(sender_preferences.settings->>'profilePhotoVisibility', 'everyone') <> 'nobody')
+                ) AS sender_has_avatar,
                 message.attachment_type, message.attachment_mime, message.attachment_size,
                 message.delivery_status, message.sent_at, message.delivered_at, message.read_at,
                 COALESCE(receipt_totals.recipient_count, 0) AS recipient_count,
@@ -528,13 +779,19 @@ export const getChatMessages = async (req, res) => {
          FROM chat_messages AS message
          JOIN users AS sender ON sender.id = message.sender_id
          LEFT JOIN chat_profiles AS sender_profile ON sender_profile.user_id = sender.id
+         LEFT JOIN chat_user_preferences AS sender_preferences ON sender_preferences.user_id = sender.id
          LEFT JOIN LATERAL (
            SELECT COUNT(*)::int AS recipient_count,
                   COUNT(*) FILTER (
                     WHERE delivery_status IN ('delivered', 'read')
                   )::int AS delivered_count,
-                  COUNT(*) FILTER (WHERE delivery_status = 'read')::int AS read_count
-           FROM chat_message_receipts
+                  COUNT(*) FILTER (
+                    WHERE delivery_status = 'read'
+                      AND COALESCE(preferences.read_receipts_enabled, true)
+                  )::int AS read_count
+           FROM chat_message_receipts AS receipt
+           LEFT JOIN chat_user_preferences AS preferences
+             ON preferences.user_id = receipt.user_id
            WHERE message_id = message.id
          ) AS receipt_totals ON true
          LEFT JOIN chat_messages AS parent
@@ -545,28 +802,15 @@ export const getChatMessages = async (req, res) => {
            AND (
              $4::text IS NULL
              OR NOT EXISTS (SELECT 1 FROM cursor)
-             OR (message.created_at, message.id) > (SELECT created_at, id FROM cursor)
+             OR ($5::text = 'before' AND (message.created_at, message.id) < (SELECT created_at, id FROM cursor))
+             OR ($5::text = 'after' AND (message.created_at, message.id) > (SELECT created_at, id FROM cursor))
            )
            AND (message.sender_id = $2 OR NOT EXISTS (
              SELECT 1 FROM chat_blocks
              WHERE user_id = $2 AND blocked_user_id = message.sender_id
            ))
          ORDER BY ${messageOrder}
-         LIMIT $3
-       ),
-       latest_selected_message AS (
-         SELECT id, created_at
-         FROM selected_messages
-         ORDER BY created_at DESC, id DESC
-         LIMIT 1
-       ),
-       mark_read AS (
-         INSERT INTO chat_conversation_reads (conversation_id, user_id, last_read_at)
-         SELECT $1, $2, created_at FROM latest_selected_message
-         ON CONFLICT (conversation_id, user_id)
-         DO UPDATE SET last_read_at = GREATEST(
-           chat_conversation_reads.last_read_at, EXCLUDED.last_read_at
-         )
+         LIMIT $3 + 1
        )
        SELECT COALESCE((
                 SELECT json_agg(to_jsonb(message) ORDER BY message.created_at, message.id)
@@ -591,10 +835,15 @@ export const getChatMessages = async (req, res) => {
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1
               ) AS latest_message_id`,
-      [conversation.id, req.user.id, messageLimit, afterMessageId],
+      [conversation.id, req.user.id, messageLimit, cursorMessageId, cursorDirection],
     );
+    const hasMore = result.messages.length > messageLimit;
+    const messages = beforeMessageId || !afterMessageId
+      ? result.messages.slice(-messageLimit)
+      : result.messages.slice(0, messageLimit);
     return res.status(200).json({
-      messages: result.messages,
+      messages,
+      hasMore,
       pinnedMessage: result.pinned_message,
       latestMessageId: result.latest_message_id,
     });
@@ -610,13 +859,22 @@ export const markChatMessagesRead = async (req, res) => {
     : [];
   if (
     !messageIds.length ||
-    messageIds.length > messageLimit ||
+    messageIds.length > receiptBatchLimit ||
     messageIds.some((id) => typeof id !== "string" || !id || id.length > 200)
   ) {
     return res.status(400).json({ message: "Choose up to 100 valid messages to mark as read." });
   }
   try {
     const pool = getPool();
+    const { rows: preferenceRows } = await pool.query(
+      `SELECT COALESCE(read_receipts_enabled, true) AS enabled
+       FROM chat_user_preferences
+       WHERE user_id = $1`,
+      [req.user.id],
+    );
+    if (preferenceRows[0]?.enabled === false) {
+      return res.status(200).json({ updatedCount: 0 });
+    }
     const { rows } = await pool.query(
       `UPDATE chat_message_receipts AS receipt
        SET delivery_status = 'read',
@@ -633,6 +891,20 @@ export const markChatMessagesRead = async (req, res) => {
     );
     const updatedIds = rows.map((row) => row.message_id);
     await refreshMessageReceiptState(pool, updatedIds);
+    if (updatedIds.length) {
+      await pool.query(
+        `INSERT INTO chat_conversation_reads (conversation_id, user_id, last_read_at)
+         SELECT conversation_id, $1, MAX(created_at)
+         FROM chat_messages
+         WHERE id = ANY($2::text[]) AND sender_id <> $1
+         GROUP BY conversation_id
+         ON CONFLICT (conversation_id, user_id)
+         DO UPDATE SET last_read_at = GREATEST(
+           chat_conversation_reads.last_read_at, EXCLUDED.last_read_at
+         )`,
+        [req.user.id, updatedIds],
+      );
+    }
     return res.status(200).json({ updatedCount: updatedIds.length });
   } catch (error) {
     console.error("Mark chat messages read failed:", error.message);
@@ -679,6 +951,30 @@ export const getChatProfile = async (req, res) => {
   } catch (error) {
     console.error("Load chat profile failed:", error.message);
     return res.status(500).json({ message: "Unable to load your chat profile right now." });
+  }
+};
+
+export const getChatStorageUsage = async (req, res) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT (
+         COALESCE((
+           SELECT SUM(attachment_size)
+           FROM chat_messages
+           WHERE sender_id = $1 AND attachment_key IS NOT NULL
+         ), 0)
+         + COALESCE((
+           SELECT SUM(media_size)
+           FROM chat_statuses
+           WHERE user_id = $1 AND media_key IS NOT NULL
+         ), 0)
+       )::bigint AS storage_bytes`,
+      [req.user.id],
+    );
+    return res.status(200).json({ storageBytes: Number(rows[0].storage_bytes) });
+  } catch (error) {
+    console.error("Load chat storage usage failed:", error.message);
+    return res.status(500).json({ message: "Unable to load storage usage right now." });
   }
 };
 
@@ -757,13 +1053,18 @@ export const updateChatProfileAvatar = async (req, res) => {
 export const getChatProfileAvatar = async (req, res) => {
   try {
     const { rows } = await getPool().query(
-      `SELECT profile.avatar_key
+      `SELECT profile.avatar_key,
+              COALESCE(preferences.settings->>'profilePhotoVisibility', 'everyone') AS visibility
        FROM chat_profiles AS profile
        JOIN users AS user_row ON user_row.id = profile.user_id
+       LEFT JOIN chat_user_preferences AS preferences ON preferences.user_id = profile.user_id
        WHERE profile.user_id = $1 AND user_row.status <> 'suspended'`,
       [req.params.userId],
     );
-    if (!rows[0]?.avatar_key) {
+    if (
+      !rows[0]?.avatar_key ||
+      (rows[0].visibility === "nobody" && req.params.userId !== req.user.id)
+    ) {
       return res.status(404).json({ message: "That profile photo is not available." });
     }
     const url = await getChatAttachmentUrl(rows[0].avatar_key, "image/webp");
@@ -782,14 +1083,19 @@ export const listChatStatuses = async (req, res) => {
   try {
     const { rows } = await getPool().query(
       `SELECT status.id, status.user_id, user_row.name AS user_name,
-              (profile.avatar_key IS NOT NULL) AS has_avatar,
+              (profile.avatar_key IS NOT NULL
+                AND (status.user_id = $1
+                  OR COALESCE(preferences.settings->>'profilePhotoVisibility', 'everyone') <> 'nobody')
+              ) AS has_avatar,
               status.body, status.media_type, status.created_at, status.expires_at
        FROM chat_statuses AS status
        JOIN users AS user_row ON user_row.id = status.user_id
        LEFT JOIN chat_profiles AS profile ON profile.user_id = status.user_id
+       LEFT JOIN chat_user_preferences AS preferences ON preferences.user_id = status.user_id
        WHERE status.expires_at > NOW() AND user_row.status <> 'suspended'
        ORDER BY status.created_at DESC
        LIMIT 200`,
+      [req.user.id],
     );
     return res.status(200).json({
       statuses: rows.map((status) => ({
@@ -918,6 +1224,13 @@ export const deleteChatMessage = async (req, res) => {
            conversation.kind = 'community'
            OR conversation.participant_one_id = $2
            OR conversation.participant_two_id = $2
+           OR (
+             conversation.kind = 'group'
+             AND EXISTS (
+               SELECT 1 FROM chat_conversation_members AS member
+               WHERE member.conversation_id = conversation.id AND member.user_id = $2
+             )
+           )
          )
        RETURNING message.id, message.conversation_id, message.attachment_key`,
       [req.params.messageId, req.user.id],
@@ -1019,6 +1332,12 @@ export const sendChatMessage = async (req, res) => {
          FROM chat_conversations
          WHERE id = $1 AND kind = 'direct'
          UNION
+         SELECT member.user_id
+         FROM chat_conversation_members AS member
+         JOIN chat_conversations AS conversation ON conversation.id = member.conversation_id
+         WHERE conversation.id = $1 AND conversation.kind = 'group'
+           AND member.user_id <> $2
+         UNION
          SELECT recipient.id
          FROM users AS recipient
          WHERE $3 = 'community'
@@ -1053,7 +1372,6 @@ export const sendChatMessage = async (req, res) => {
       [conversation.id, req.user.id, conversation.kind, sent.id, sent.sent_at],
     );
     await refreshMessageReceiptState(client, [sent.id]);
-    await client.query("SELECT pg_notify('chat_messages', $1)", [conversation.id]);
     await client.query("COMMIT");
     committed = true;
     const { rows } = await pool.query(
@@ -1067,7 +1385,14 @@ export const sendChatMessage = async (req, res) => {
                WHERE message_id = message.id AND delivery_status IN ('delivered', 'read')
               ) AS delivered_count,
               (SELECT COUNT(*)::int FROM chat_message_receipts
-               WHERE message_id = message.id AND delivery_status = 'read') AS read_count,
+               WHERE message_id = message.id
+                 AND delivery_status = 'read'
+                 AND COALESCE((
+                   SELECT read_receipts_enabled
+                   FROM chat_user_preferences
+                   WHERE user_id = chat_message_receipts.user_id
+                 ), true)
+              ) AS read_count,
               sender.name AS sender_name,
               (sender_profile.avatar_key IS NOT NULL) AS sender_has_avatar
        FROM chat_messages AS message
@@ -1126,6 +1451,13 @@ export const toggleChatReaction = async (req, res) => {
            conversation.kind = 'community'
            OR conversation.participant_one_id = $2
            OR conversation.participant_two_id = $2
+           OR (
+             conversation.kind = 'group'
+             AND EXISTS (
+               SELECT 1 FROM chat_conversation_members AS member
+               WHERE member.conversation_id = conversation.id AND member.user_id = $2
+             )
+           )
          )
          AND (message.sender_id = $2 OR NOT EXISTS (
            SELECT 1 FROM chat_blocks
@@ -1268,6 +1600,13 @@ export const reportChatMessage = async (req, res) => {
            conversation.kind = 'community'
            OR conversation.participant_one_id = $2
            OR conversation.participant_two_id = $2
+           OR (
+             conversation.kind = 'group'
+             AND EXISTS (
+               SELECT 1 FROM chat_conversation_members AS member
+               WHERE member.conversation_id = conversation.id AND member.user_id = $2
+             )
+           )
          )`,
       [req.params.messageId, req.user.id],
     );

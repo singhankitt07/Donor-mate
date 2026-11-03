@@ -9,6 +9,10 @@ import {
 } from "../utils/session.js";
 import { isIndianPostalCode, isIndianRegion } from "../utils/india.js";
 import { BLOOD_GROUPS } from "../utils/bloodCompatibility.js";
+import {
+  ChatMediaConfigurationError,
+  removeChatAttachment,
+} from "../services/chatMedia.js";
 
 const toUser = (row) => ({
   _id: row.id,
@@ -267,6 +271,62 @@ export const logout = async (req, res) => {
     req.secure || req.headers["x-forwarded-proto"] === "https";
   res.setHeader("Set-Cookie", expiredSessionCookie(secure));
   res.status(200).json({ message: "Logged out successfully." });
+};
+
+export const deleteAccount = async (req, res) => {
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!password || req.body?.confirmation !== "DELETE") {
+    return res.status(400).json({ message: 'Enter your password and type "DELETE" to confirm.' });
+  }
+
+  let client;
+  try {
+    const pool = getPool();
+    const { rows: accountRows } = await pool.query(
+      "SELECT password FROM users WHERE id = $1 AND status <> 'suspended'",
+      [req.user.id],
+    );
+    if (!accountRows[0]) return res.status(404).json({ message: "Account not found." });
+    if (!(await bcrypt.compare(password, accountRows[0].password))) {
+      return res.status(403).json({ message: "The password is incorrect." });
+    }
+
+    const { rows: mediaRows } = await pool.query(
+      `SELECT attachment_key AS media_key
+       FROM chat_messages
+       WHERE sender_id = $1 AND attachment_key IS NOT NULL
+       UNION
+       SELECT media_key FROM chat_statuses
+       WHERE user_id = $1 AND media_key IS NOT NULL
+       UNION
+       SELECT avatar_key AS media_key FROM chat_profiles
+       WHERE user_id = $1 AND avatar_key IS NOT NULL`,
+      [req.user.id],
+    );
+    for (const media of mediaRows) await removeChatAttachment(media.media_key);
+
+    client = await pool.connect();
+    await client.query("BEGIN");
+    await client.query("DELETE FROM blood_requests WHERE requested_by = $1", [req.user.id]);
+    const { rowCount } = await client.query("DELETE FROM users WHERE id = $1", [req.user.id]);
+    if (rowCount !== 1) throw new Error("Account deletion did not remove the requested user.");
+    await client.query("COMMIT");
+
+    const secure = req.secure || req.headers["x-forwarded-proto"] === "https";
+    res.setHeader("Set-Cookie", expiredSessionCookie(secure));
+    return res.status(200).json({ message: "Your account and associated chat data were deleted." });
+  } catch (error) {
+    if (client) await client.query("ROLLBACK");
+    if (error instanceof ChatMediaConfigurationError) {
+      return res.status(503).json({
+        message: "Chat media storage is unavailable, so the account was not deleted.",
+      });
+    }
+    console.error("Delete account failed:", error.message);
+    return res.status(500).json({ message: "Unable to delete your account right now." });
+  } finally {
+    client?.release();
+  }
 };
 
 export const updateProfile = async (req, res) => {

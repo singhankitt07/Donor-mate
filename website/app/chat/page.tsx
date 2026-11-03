@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, Fragment, KeyboardEvent, UIEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import EmojiPicker, { EmojiClickData } from "emoji-picker-react";
 import {
@@ -11,8 +11,9 @@ import {
 
 type Conversation = {
   id: string;
-  kind: "community" | "direct";
+  kind: "community" | "direct" | "group";
   name: string;
+  icon: string | null;
   topic: string | null;
   muted: boolean;
   otherUserId: string | null;
@@ -44,8 +45,11 @@ type ChatMessage = {
   delivered_count?: number;
   read_count?: number;
   pinned?: boolean;
-  delivery?: "sending";
+  delivery?: "sending" | "failed";
   localConversationId?: string;
+  retryBody?: string;
+  retryAttachment?: File | null;
+  retryParentMessageId?: string | null;
 };
 
 type ChatStatus = {
@@ -70,6 +74,7 @@ type ChatMember = {
   id: string;
   name: string;
   user_type: string;
+  about?: string | null;
 };
 
 type BlockedMember = {
@@ -85,10 +90,37 @@ type ChatPresence = {
   otherLastSeenAt: string | null;
 };
 type ChatTheme = "rose" | "ocean" | "meadow" | "lavender" | "sunset";
+type AppearanceMode = "light" | "dark" | "system";
+type ChatSettingsSection = "Account" | "Privacy" | "Chats" | "Data" | "Appearance" | "Notifications";
+type UserChatSettings = {
+  about: string;
+  profilePhotoVisibility: "everyone" | "nobody";
+  aboutVisibility: "everyone" | "nobody";
+  wallpaper: "default" | "warm" | "calm" | "mint";
+  fontSize: "small" | "medium" | "large";
+  enterIsSend: boolean;
+  autoDownloadMedia: "never" | "wifi" | "always";
+  messageNotifications: boolean;
+  notificationSound: boolean;
+  groupNotifications: boolean;
+};
 type CommunitySummary = {
   totalMembers: number;
   onlineMembers: number;
   communityRooms: number;
+};
+
+const defaultUserChatSettings: UserChatSettings = {
+  about: "",
+  profilePhotoVisibility: "everyone",
+  aboutVisibility: "everyone",
+  wallpaper: "default",
+  fontSize: "medium",
+  enterIsSend: true,
+  autoDownloadMedia: "wifi",
+  messageNotifications: true,
+  notificationSound: true,
+  groupNotifications: true,
 };
 
 const chatThemes: { id: ChatTheme; label: string }[] = [
@@ -139,6 +171,23 @@ function formatLastSeen(value: string | null) {
   return `Last seen ${date.toLocaleDateString([], { day: "numeric", month: "short" })} at ${time}`;
 }
 
+function formatMessageDate(value: string) {
+  const date = new Date(value);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return date.toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" });
+}
+
+function shouldAutoDownloadMedia(mode: UserChatSettings["autoDownloadMedia"]) {
+  if (mode === "always") return true;
+  if (mode === "never" || typeof navigator === "undefined") return false;
+  const connection = (navigator as Navigator & { connection?: { type?: string } }).connection;
+  return connection?.type === "wifi";
+}
+
 function MediaIcon({ kind }: { kind: "image" | "audio" | "video" | "notification" }) {
   if (kind === "image") {
     return (
@@ -176,15 +225,17 @@ function MediaIcon({ kind }: { kind: "image" | "audio" | "video" | "notification
 function ChatAvatar({
   label,
   avatarUrl,
+  icon,
   isCommunity = false,
 }: {
   label: string;
   avatarUrl?: string | null;
+  icon?: string | null;
   isCommunity?: boolean;
 }) {
   return (
     <span className="chat-avatar" aria-hidden="true">
-      {avatarUrl ? (
+      {icon ? icon : avatarUrl ? (
         // eslint-disable-next-line @next/next/no-img-element
         <img src={avatarUrl} alt="" />
       ) : isCommunity ? "✦" : label.slice(0, 1).toUpperCase()}
@@ -199,8 +250,19 @@ export default function ChatPage() {
   const [activeId, setActiveId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [blockedUsers, setBlockedUsers] = useState<BlockedMember[]>([]);
+  const [conversationFilter, setConversationFilter] = useState("");
   const [search, setSearch] = useState("");
   const [searchResults, setSearchResults] = useState<ChatMember[]>([]);
+  const [chatMenuOpen, setChatMenuOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [createChatKind, setCreateChatKind] = useState<"group" | "community" | null>(null);
+  const [creatingChat, setCreatingChat] = useState(false);
+  const [newChatName, setNewChatName] = useState("");
+  const [newChatDescription, setNewChatDescription] = useState("");
+  const [newChatIcon, setNewChatIcon] = useState("");
+  const [groupMemberSearch, setGroupMemberSearch] = useState("");
+  const [groupMemberResults, setGroupMemberResults] = useState<ChatMember[]>([]);
+  const [selectedGroupMembers, setSelectedGroupMembers] = useState<ChatMember[]>([]);
   const [messageBody, setMessageBody] = useState("");
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
   const [messageSearch, setMessageSearch] = useState("");
@@ -213,6 +275,17 @@ export default function ChatPage() {
     otherLastSeenAt: null,
   });
   const [chatTheme, setChatTheme] = useState<ChatTheme>("rose");
+  const [appearanceMode, setAppearanceMode] = useState<AppearanceMode>("system");
+  const [readReceiptsEnabled, setReadReceiptsEnabled] = useState(true);
+  const [showOnline, setShowOnline] = useState(true);
+  const [chatSettings, setChatSettings] = useState<UserChatSettings>(defaultUserChatSettings);
+  const [aboutDraft, setAboutDraft] = useState("");
+  const [settingsSection, setSettingsSection] = useState<ChatSettingsSection>("Account");
+  const [storageUsageBytes, setStorageUsageBytes] = useState(0);
+  const [accountPassword, setAccountPassword] = useState("");
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [chatPreferencesLoaded, setChatPreferencesLoaded] = useState(false);
   const [selectedCommunityChannel, setSelectedCommunityChannel] = useState<CommunityChannel>("general");
   const [communitySummary, setCommunitySummary] = useState<CommunitySummary>({
     totalMembers: 0,
@@ -235,6 +308,9 @@ export default function ChatPage() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [live, setLive] = useState(false);
   const [showConversationList, setShowConversationList] = useState(true);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -248,15 +324,53 @@ export default function ChatPage() {
   const recordingTimerRef = useRef<number | null>(null);
   const recordingStopTimerRef = useRef<number | null>(null);
   const activeConversationIdRef = useRef("");
+  const chatMenuRef = useRef<HTMLDivElement>(null);
   const typingRef = useRef(false);
   const typingTimeoutRef = useRef<number | null>(null);
+  const typingDebounceRef = useRef<number | null>(null);
   const notificationPermissionRef = useRef<NotificationPermission | "unsupported">("default");
+  const chatSettingsRef = useRef(chatSettings);
   const conversationSnapshotsRef = useRef(new Map<string, string | null>());
   const conversationSnapshotReadyRef = useRef(false);
+  const loadingOlderMessagesRef = useRef(false);
+  const shouldAutoScrollRef = useRef(true);
   const activeConversation = conversations.find((conversation) => conversation.id === activeId);
   const otherUserId = activeConversation?.kind === "direct"
     ? activeConversation.otherUserId
     : null;
+  const isDefaultCommunityRoom = activeConversation?.kind === "community" &&
+    Object.values(communityChannelConversationIds).includes(activeConversation.id);
+
+  useEffect(() => {
+    chatSettingsRef.current = chatSettings;
+  }, [chatSettings]);
+
+  useEffect(() => {
+    if (!chatMenuOpen) return;
+    const closeOnOutsideClick = (event: PointerEvent) => {
+      if (!chatMenuRef.current?.contains(event.target as Node)) setChatMenuOpen(false);
+    };
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setChatMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOnOutsideClick);
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOnOutsideClick);
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [chatMenuOpen]);
+
+  useEffect(() => {
+    if (!createChatKind && !settingsOpen) return;
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setCreateChatKind(null);
+      setSettingsOpen(false);
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [createChatKind, settingsOpen]);
 
   useEffect(() => {
     if (!activeConversation || activeConversation.kind !== "community") return;
@@ -280,13 +394,27 @@ export default function ChatPage() {
           conversation.lastMessageAt &&
           conversation.lastMessageAt !== previousLastMessageAt &&
           conversation.unreadCount > 0 &&
-          !conversation.muted
+          !conversation.muted &&
+          chatSettingsRef.current.messageNotifications &&
+          (conversation.kind === "direct" || chatSettingsRef.current.groupNotifications)
         ) {
           try {
             new Notification(conversation.name, {
               body: conversation.lastMessage || "You have a new message.",
               tag: `donor-mate-${conversation.id}-${conversation.lastMessageAt}`,
             });
+            if (chatSettingsRef.current.notificationSound && "AudioContext" in window) {
+              const audioContext = new AudioContext();
+              const oscillator = audioContext.createOscillator();
+              const gain = audioContext.createGain();
+              oscillator.frequency.value = 740;
+              gain.gain.value = 0.035;
+              oscillator.connect(gain);
+              gain.connect(audioContext.destination);
+              oscillator.start();
+              oscillator.stop(audioContext.currentTime + 0.12);
+              oscillator.onended = () => void audioContext.close();
+            }
           } catch (reason) {
             setError(reason instanceof Error ? reason.message : "The desktop notification could not be shown.");
           }
@@ -321,13 +449,69 @@ export default function ChatPage() {
   }
 
   async function loadChatPreferences() {
-    const result = await apiRequest<{ theme: ChatTheme }>("/api/chat/preferences");
+    const result = await apiRequest<{
+      theme: ChatTheme;
+      appearanceMode: AppearanceMode;
+      readReceiptsEnabled: boolean;
+      showOnline: boolean;
+      settings: Partial<UserChatSettings>;
+    }>("/api/chat/preferences");
     setChatTheme(result.theme);
+    setAppearanceMode(result.appearanceMode);
+    setReadReceiptsEnabled(result.readReceiptsEnabled);
+    setShowOnline(result.showOnline);
+    setChatSettings({ ...defaultUserChatSettings, ...result.settings });
+    setAboutDraft(result.settings.about ?? "");
+    setChatPreferencesLoaded(true);
   }
 
   async function loadCommunitySummary() {
     const result = await apiRequest<{ summary: CommunitySummary }>("/api/chat/community/summary");
     setCommunitySummary(result.summary);
+  }
+
+  async function loadStorageUsage() {
+    const result = await apiRequest<{ storageBytes: number }>("/api/chat/storage");
+    setStorageUsageBytes(result.storageBytes);
+  }
+
+  function openChatSettings() {
+    setSettingsOpen(true);
+    setSettingsSection("Account");
+    void loadStorageUsage().catch((reason: unknown) => {
+      setError(reason instanceof Error ? reason.message : "Storage usage could not be loaded.");
+    });
+  }
+
+  async function clearChatCache() {
+    try {
+      if ("caches" in window) {
+        const cacheNames = await window.caches.keys();
+        await Promise.all(cacheNames.map((cacheName) => window.caches.delete(cacheName)));
+      }
+      setError("Cached website data cleared.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Cached data could not be cleared.");
+    }
+  }
+
+  function exportLoadedMessages() {
+    const exportData = messages
+      .filter((message) => !message.delivery)
+      .map(({ id, body, created_at, sender_name, attachment_type }) => ({
+        id,
+        body,
+        createdAt: created_at,
+        sender: sender_name,
+        attachmentType: attachment_type ?? null,
+      }));
+    const file = new Blob([JSON.stringify(exportData, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(file);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "donor-mate-chat-history.json";
+    anchor.click();
+    URL.revokeObjectURL(url);
   }
 
   useEffect(() => {
@@ -371,9 +555,11 @@ export default function ChatPage() {
   }, []);
 
   useEffect(() => {
-    if (user && notificationPermission === "default") setNotificationPromptOpen(true);
+    if (user && chatSettings.messageNotifications && notificationPermission === "default") {
+      setNotificationPromptOpen(true);
+    }
     else setNotificationPromptOpen(false);
-  }, [notificationPermission, user]);
+  }, [chatSettings.messageNotifications, notificationPermission, user]);
 
   useEffect(() => {
     if (!user) return;
@@ -401,6 +587,8 @@ export default function ChatPage() {
   useEffect(() => () => {
     if (recordingTimerRef.current !== null) window.clearInterval(recordingTimerRef.current);
     if (recordingStopTimerRef.current !== null) window.clearTimeout(recordingStopTimerRef.current);
+    if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
+    if (typingDebounceRef.current !== null) window.clearTimeout(typingDebounceRef.current);
     if (mediaRecorderRef.current?.state === "recording") mediaRecorderRef.current.stop();
     recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
   }, []);
@@ -410,6 +598,10 @@ export default function ChatPage() {
     if (!activeId) {
       setMessages([]);
       setLive(false);
+      setHasOlderMessages(false);
+      loadingOlderMessagesRef.current = false;
+      shouldAutoScrollRef.current = true;
+      setShowScrollToBottom(false);
       return;
     }
     setMessages([]);
@@ -426,10 +618,12 @@ export default function ChatPage() {
     let active = true;
     let requestInProgress = false;
     let refreshQueued = false;
+    let queuedFullRefresh = false;
     let lastMessageId: string | null = null;
     async function refreshMessages(forceFullRefresh = false) {
       if (requestInProgress) {
         refreshQueued ||= forceFullRefresh;
+        queuedFullRefresh ||= forceFullRefresh;
         return;
       }
       requestInProgress = true;
@@ -441,6 +635,7 @@ export default function ChatPage() {
           messages: ChatMessage[];
           pinnedMessage: typeof pinnedMessage;
           latestMessageId: string | null;
+          hasMore: boolean;
         }>(
           `/api/chat/conversations/${encodeURIComponent(activeId)}/messages${afterMessageId}`,
         );
@@ -452,20 +647,28 @@ export default function ChatPage() {
               ? current
               : result.pinnedMessage,
           );
-          if (result.messages.length < 100 && result.latestMessageId) {
-            lastMessageId = result.latestMessageId;
-          }
+          if (!afterMessageId) setHasOlderMessages(result.hasMore);
           if (result.messages.length > 0) {
-            lastMessageId = result.messages.length < 100
-              ? result.latestMessageId ?? result.messages.at(-1)?.id ?? lastMessageId
-              : result.messages.at(-1)?.id ?? lastMessageId;
+            lastMessageId = afterMessageId
+              ? result.messages.at(-1)?.id ?? lastMessageId
+              : result.latestMessageId ?? result.messages.at(-1)?.id ?? lastMessageId;
             setMessages((current) => {
               const receivedIds = new Set(result.messages.map((message) => message.id));
               if (!afterMessageId) {
                 const pending = current.filter((message) =>
-                  message.delivery === "sending" && message.localConversationId === activeId,
+                  (message.delivery === "sending" || message.delivery === "failed") &&
+                  message.localConversationId === activeId,
                 );
+                const firstLoadedMessageTime = result.messages[0]?.created_at;
+                const older = firstLoadedMessageTime
+                  ? current.filter((message) =>
+                    !message.delivery &&
+                    new Date(message.created_at).getTime() < new Date(firstLoadedMessageTime).getTime() &&
+                    !receivedIds.has(message.id),
+                  )
+                  : [];
                 return [
+                  ...older,
                   ...result.messages,
                   ...pending.filter((message) => !receivedIds.has(message.id)),
                 ];
@@ -476,14 +679,13 @@ export default function ChatPage() {
                 ...result.messages.filter((message) => !currentIds.has(message.id)),
               ];
             });
-            void loadConversations().catch((reason: unknown) => {
-              setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
-            });
           } else if (forceFullRefresh) {
             setMessages((current) => current.filter((message) =>
-              message.delivery === "sending" && message.localConversationId === activeId,
+              (message.delivery === "sending" || message.delivery === "failed") &&
+              message.localConversationId === activeId,
             ));
           }
+          if (afterMessageId && result.hasMore) refreshQueued = true;
         }
       } catch (reason) {
         if (active) {
@@ -493,8 +695,10 @@ export default function ChatPage() {
       } finally {
         requestInProgress = false;
         if (active && refreshQueued) {
+          const forceNextRefresh = queuedFullRefresh;
           refreshQueued = false;
-          void refreshMessages(true);
+          queuedFullRefresh = false;
+          void refreshMessages(forceNextRefresh);
         }
       }
     }
@@ -522,43 +726,121 @@ export default function ChatPage() {
     eventSource.onerror = () => {
       if (active) setLive(false);
     };
-    const fallbackInterval = window.setInterval(() => {
-      void refreshMessages();
-    }, 15000);
-    const fullRefreshInterval = window.setInterval(() => {
-      void refreshMessages(true);
-    }, 60000);
     return () => {
       active = false;
       eventSource.close();
-      window.clearInterval(fallbackInterval);
-      window.clearInterval(fullRefreshInterval);
     };
   }, [activeId, user?._id]);
 
+  async function loadOlderMessages() {
+    const firstLoadedMessage = messages.find((message) => !message.delivery);
+    if (
+      !activeId ||
+      !firstLoadedMessage ||
+      !hasOlderMessages ||
+      loadingOlderMessagesRef.current
+    ) return;
+    const conversationId = activeId;
+    const list = document.querySelector<HTMLElement>(".chat-message-list");
+    const previousHeight = list?.scrollHeight ?? 0;
+    loadingOlderMessagesRef.current = true;
+    setLoadingOlderMessages(true);
+    try {
+      const result = await apiRequest<{
+        messages: ChatMessage[];
+        hasMore: boolean;
+      }>(
+        `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages?before=${encodeURIComponent(firstLoadedMessage.id)}`,
+      );
+      if (activeConversationIdRef.current !== conversationId) return;
+      const existingIds = new Set(messages.map((message) => message.id));
+      const older = result.messages.filter((message) => !existingIds.has(message.id));
+      setMessages((current) => {
+        const currentIds = new Set(current.map((message) => message.id));
+        return [
+          ...older.filter((message) => !currentIds.has(message.id)),
+          ...current,
+        ];
+      });
+      setHasOlderMessages(result.hasMore);
+      requestAnimationFrame(() => {
+        if (activeConversationIdRef.current === conversationId && list) {
+          list.scrollTop += list.scrollHeight - previousHeight;
+        }
+      });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Older messages could not be loaded.");
+    } finally {
+      loadingOlderMessagesRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }
+
   const readingMessageIdsRef = useRef(new Set<string>());
   useEffect(() => {
-    if (!activeId || !user) return;
+    if (!activeId || !user || !chatPreferencesLoaded || !readReceiptsEnabled) return;
     const messageList = document.querySelector(".chat-message-list");
     if (!messageList || typeof IntersectionObserver === "undefined") return;
+    const pendingMessageIds = new Set<string>();
+    let flushTimer: number | undefined;
+
+    const flushReadReceipts = () => {
+      flushTimer = undefined;
+      if (document.visibilityState !== "visible" || !readReceiptsEnabled) {
+        pendingMessageIds.forEach((id) => readingMessageIdsRef.current.delete(id));
+        pendingMessageIds.clear();
+        return;
+      }
+
+      const messageIds = [...pendingMessageIds].slice(0, 100);
+      messageIds.forEach((id) => pendingMessageIds.delete(id));
+      if (!messageIds.length) return;
+
+      void apiRequest<{ updatedCount: number }>("/api/chat/messages/receipts/read", {
+        method: "POST",
+        body: JSON.stringify({ messageIds }),
+      }).then((result) => {
+        if (result.updatedCount === 0) {
+          messageIds.forEach((id) => readingMessageIdsRef.current.delete(id));
+        }
+      }).catch((reason: unknown) => {
+        messageIds.forEach((id) => readingMessageIdsRef.current.delete(id));
+        setError(reason instanceof Error ? reason.message : "Message read receipts could not be updated.");
+      }).finally(() => {
+        if (pendingMessageIds.size && flushTimer === undefined) {
+          flushTimer = window.setTimeout(flushReadReceipts, 75);
+        }
+      });
+    };
+
     const observer = new IntersectionObserver((entries) => {
       if (document.visibilityState !== "visible") return;
       const messageIds = entries
-        .filter((entry) => entry.isIntersecting && entry.intersectionRatio >= 0.65)
+        .filter((entry) => entry.isIntersecting)
         .map((entry) => (entry.target as HTMLElement).dataset.messageId)
         .filter((id): id is string =>
           id !== undefined && !readingMessageIdsRef.current.has(id),
         );
       if (!messageIds.length) return;
-      messageIds.forEach((id) => readingMessageIdsRef.current.add(id));
-      void apiRequest<{ updatedCount: number }>("/api/chat/messages/receipts/read", {
-        method: "POST",
-        body: JSON.stringify({ messageIds }),
-      }).catch((reason: unknown) => {
-        messageIds.forEach((id) => readingMessageIdsRef.current.delete(id));
-        setError(reason instanceof Error ? reason.message : "Message read receipts could not be updated.");
+      messageIds.forEach((id) => {
+        readingMessageIdsRef.current.add(id);
+        pendingMessageIds.add(id);
       });
-    }, { root: messageList, threshold: 0.65 });
+      if (flushTimer === undefined) flushTimer = window.setTimeout(flushReadReceipts, 75);
+    }, { root: messageList, threshold: 0.1 });
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      for (const message of messages) {
+        if (message.sender_id === user._id || message.delivery_status === "read" || message.delivery) {
+          continue;
+        }
+        const element = document.getElementById(`chat-message-${message.id}`);
+        if (element) {
+          observer.unobserve(element);
+          observer.observe(element);
+        }
+      }
+    };
     for (const message of messages) {
       if (
         message.sender_id !== user._id &&
@@ -569,8 +851,15 @@ export default function ChatPage() {
         if (element) observer.observe(element);
       }
     }
-    return () => observer.disconnect();
-  }, [activeId, messages, user]);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      observer.disconnect();
+      if (flushTimer !== undefined) window.clearTimeout(flushTimer);
+      pendingMessageIds.forEach((id) => readingMessageIdsRef.current.delete(id));
+      pendingMessageIds.clear();
+    };
+  }, [activeId, chatPreferencesLoaded, messages, readReceiptsEnabled, user]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -595,17 +884,22 @@ export default function ChatPage() {
   }, [activeId]);
 
   useEffect(() => {
-    if (messages.length) bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    if (!messages.length) return;
+    if (shouldAutoScrollRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      setShowScrollToBottom(false);
+    } else {
+      setShowScrollToBottom(true);
+    }
   }, [activeId, messages.at(-1)?.id]);
 
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      void loadConversations().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
-      });
-    }, 8000);
-    return () => window.clearInterval(interval);
-  }, []);
+  function handleMessageListScroll(event: UIEvent<HTMLDivElement>) {
+    const element = event.currentTarget;
+    shouldAutoScrollRef.current =
+      element.scrollHeight - element.scrollTop - element.clientHeight < 100;
+    setShowScrollToBottom(!shouldAutoScrollRef.current && messages.length > 0);
+    if (element.scrollTop < 64) void loadOlderMessages();
+  }
 
   async function searchMessages(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -648,6 +942,95 @@ export default function ChatPage() {
     } catch (reason) {
       setChatTheme(previousTheme);
       setError(reason instanceof Error ? reason.message : "Chat appearance could not be saved.");
+    }
+  }
+
+  async function updateAppearanceMode(nextMode: AppearanceMode) {
+    if (nextMode === appearanceMode) return;
+    const previousMode = appearanceMode;
+    setAppearanceMode(nextMode);
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ appearanceMode: nextMode }),
+      });
+    } catch (reason) {
+      setAppearanceMode(previousMode);
+      setError(reason instanceof Error ? reason.message : "Appearance preference could not be saved.");
+    }
+  }
+
+  async function updateUserSettings(patch: Partial<UserChatSettings>) {
+    const previousSettings = chatSettings;
+    const nextSettings = { ...previousSettings, ...patch };
+    setChatSettings(nextSettings);
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ settings: patch }),
+      });
+    } catch (reason) {
+      setChatSettings(previousSettings);
+      setError(reason instanceof Error ? reason.message : "Settings could not be saved.");
+    }
+  }
+
+  async function updateShowOnline(nextValue: boolean) {
+    const previousValue = showOnline;
+    setShowOnline(nextValue);
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ showOnline: nextValue }),
+      });
+    } catch (reason) {
+      setShowOnline(previousValue);
+      setError(reason instanceof Error ? reason.message : "Privacy preference could not be saved.");
+    }
+  }
+
+  async function logoutFromSettings() {
+    try {
+      await apiRequest("/api/auth/logout", { method: "POST" });
+      router.push("/login");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Unable to log out.");
+    }
+  }
+
+  async function deleteAccountFromSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (deleteConfirmation !== "DELETE") {
+      setError('Type "DELETE" to confirm account deletion.');
+      return;
+    }
+    setDeletingAccount(true);
+    setError("");
+    try {
+      await apiRequest("/api/auth/me", {
+        method: "DELETE",
+        body: JSON.stringify({ password: accountPassword, confirmation: deleteConfirmation }),
+      });
+      router.push("/login");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Account deletion failed.");
+    } finally {
+      setDeletingAccount(false);
+    }
+  }
+
+  async function updateReadReceipts(nextEnabled: boolean) {
+    if (nextEnabled === readReceiptsEnabled) return;
+    const previousValue = readReceiptsEnabled;
+    setReadReceiptsEnabled(nextEnabled);
+    try {
+      await apiRequest("/api/chat/preferences", {
+        method: "PATCH",
+        body: JSON.stringify({ readReceiptsEnabled: nextEnabled }),
+      });
+    } catch (reason) {
+      setReadReceiptsEnabled(previousValue);
+      setError(reason instanceof Error ? reason.message : "Privacy preference could not be saved.");
     }
   }
 
@@ -875,9 +1258,22 @@ export default function ChatPage() {
     setMessageBody(value);
     if (!activeId) return;
     if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
-    if (value.trim() && !typingRef.current) void setTypingState(true);
+    if (typingDebounceRef.current !== null) {
+      window.clearTimeout(typingDebounceRef.current);
+      typingDebounceRef.current = null;
+    }
+    if (value.trim() && !typingRef.current) {
+      typingDebounceRef.current = window.setTimeout(() => {
+        typingDebounceRef.current = null;
+        if (value.trim()) void setTypingState(true);
+      }, 250);
+    }
     typingTimeoutRef.current = window.setTimeout(() => {
       typingTimeoutRef.current = null;
+      if (typingDebounceRef.current !== null) {
+        window.clearTimeout(typingDebounceRef.current);
+        typingDebounceRef.current = null;
+      }
       void setTypingState(false);
     }, 2200);
   }
@@ -915,6 +1311,68 @@ export default function ChatPage() {
     }
   }
 
+  async function searchGroupMembers() {
+    const query = groupMemberSearch.trim();
+    if (query.length < 2) return;
+    setError("");
+    try {
+      const result = await apiRequest<{ users: ChatMember[] }>(
+        `/api/chat/users?q=${encodeURIComponent(query)}`,
+      );
+      setGroupMemberResults(result.users.filter(
+        (member) => !selectedGroupMembers.some((selected) => selected.id === member.id),
+      ));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Member search failed.");
+    }
+  }
+
+  function openCreateChat(kind: "group" | "community") {
+    setChatMenuOpen(false);
+    setCreateChatKind(kind);
+    setNewChatName("");
+    setNewChatDescription("");
+    setNewChatIcon("");
+    setGroupMemberSearch("");
+    setGroupMemberResults([]);
+    setSelectedGroupMembers([]);
+  }
+
+  async function createChat(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!createChatKind || creatingChat) return;
+    if (createChatKind === "group" && !selectedGroupMembers.length) {
+      setError("Choose at least one member for the group.");
+      return;
+    }
+    setCreatingChat(true);
+    setError("");
+    try {
+      const result = await apiRequest<{ conversationId: string }>(
+        `/api/chat/${createChatKind === "group" ? "groups" : "communities"}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: newChatName.trim(),
+            description: newChatDescription.trim(),
+            icon: newChatIcon.trim(),
+            ...(createChatKind === "group"
+              ? { memberIds: selectedGroupMembers.map((member) => member.id) }
+              : {}),
+          }),
+        },
+      );
+      await loadConversations();
+      setActiveId(result.conversationId);
+      setShowConversationList(false);
+      setCreateChatKind(null);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The conversation could not be created.");
+    } finally {
+      setCreatingChat(false);
+    }
+  }
+
   async function startConversation(member: ChatMember) {
     setError("");
     try {
@@ -929,6 +1387,29 @@ export default function ChatPage() {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Conversation could not be started.");
     }
+  }
+
+  async function submitMessageToApi(
+    conversationId: string,
+    body: string,
+    attachment: File | null,
+    parentMessageId: string | null,
+  ) {
+    return apiRequest<{ message: ChatMessage }>(
+      `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
+      {
+        method: "POST",
+        body: attachment
+          ? (() => {
+            const form = new FormData();
+            form.set("body", body);
+            if (parentMessageId) form.set("parentMessageId", parentMessageId);
+            form.set("attachment", attachment);
+            return form;
+          })()
+          : JSON.stringify({ body, parentMessageId }),
+      },
+    );
   }
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
@@ -947,13 +1428,18 @@ export default function ChatPage() {
       sender_name: user?.name ?? "You",
       reactions: [],
       attachment_type: attachment
-        ? attachment.type.startsWith("image/") ? "image" : "audio"
+        ? attachment.type.startsWith("image/")
+          ? "image"
+          : attachment.type.startsWith("video/") ? "video" : "audio"
         : null,
       parent_message_id: replyingTo?.id ?? null,
       parent_body: replyingTo?.body ?? null,
       parent_sender_name: replyingTo?.sender_name ?? null,
       delivery: "sending",
       localConversationId: conversationId,
+      retryBody: body,
+      retryAttachment: attachment,
+      retryParentMessageId: replyingTo?.id ?? null,
     };
     setError("");
     setSending(true);
@@ -961,24 +1447,17 @@ export default function ChatPage() {
     setSelectedAttachment(null);
     setReplyTarget(null);
     if (typingTimeoutRef.current !== null) window.clearTimeout(typingTimeoutRef.current);
+    if (typingDebounceRef.current !== null) window.clearTimeout(typingDebounceRef.current);
     typingTimeoutRef.current = null;
+    typingDebounceRef.current = null;
     void setTypingState(false);
     setMessages((current) => [...current, pendingMessage]);
     try {
-      const result = await apiRequest<{ message: ChatMessage }>(
-        `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
-        {
-          method: "POST",
-          body: attachment
-            ? (() => {
-              const form = new FormData();
-              form.set("body", body);
-              if (replyingTo) form.set("parentMessageId", replyingTo.id);
-              form.set("attachment", attachment);
-              return form;
-            })()
-            : JSON.stringify({ body, parentMessageId: replyingTo?.id }),
-        },
+      const result = await submitMessageToApi(
+        conversationId,
+        body,
+        attachment,
+        replyingTo?.id ?? null,
       );
       setMessages((current) => {
         if (current.some((message) => message.id === result.message.id)) {
@@ -997,9 +1476,51 @@ export default function ChatPage() {
         setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
       });
     } catch (reason) {
-      setMessages((current) => current.filter((message) => message.id !== temporaryId));
+      setMessages((current) => current.map((message) =>
+        message.id === temporaryId ? { ...message, delivery: "failed" } : message,
+      ));
       setMessageBody((current) => current || body);
       setSelectedAttachment((current) => current || attachment);
+      setError(reason instanceof Error ? reason.message : "Your message could not be sent.");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function retryPendingMessage(message: ChatMessage) {
+    const conversationId = message.localConversationId;
+    if (!conversationId || message.delivery !== "failed" || sending) return;
+    setSending(true);
+    setError("");
+    setMessageBody((current) => current === (message.retryBody ?? message.body) ? "" : current);
+    setSelectedAttachment((current) =>
+      current === (message.retryAttachment ?? null) ? null : current,
+    );
+    setMessages((current) => current.map((item) =>
+      item.id === message.id ? { ...item, delivery: "sending" } : item,
+    ));
+    try {
+      const result = await submitMessageToApi(
+        conversationId,
+        message.retryBody ?? message.body,
+        message.retryAttachment ?? null,
+        message.retryParentMessageId ?? null,
+      );
+      setMessages((current) => current.map((item) =>
+        item.id === message.id ? {
+          ...result.message,
+          reactions: [],
+          parent_body: message.parent_body,
+          parent_sender_name: message.parent_sender_name,
+        } : item,
+      ));
+      void loadConversations().catch((reason: unknown) => {
+        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+      });
+    } catch (reason) {
+      setMessages((current) => current.map((item) =>
+        item.id === message.id ? { ...item, delivery: "failed" } : item,
+      ));
       setError(reason instanceof Error ? reason.message : "Your message could not be sent.");
     } finally {
       setSending(false);
@@ -1028,29 +1549,48 @@ export default function ChatPage() {
     const conversationId = activeId;
     if (!conversationId) return;
     setError("");
+    const message = messages.find((item) => item.id === messageId);
+    if (!message) return;
+    const previousReactions = message.reactions;
+    const currentReaction = previousReactions.find((reaction) => reaction.emoji === emoji);
+    const nextReactions = currentReaction?.reactedByMe
+      ? currentReaction.count > 1
+        ? previousReactions.map((reaction) =>
+          reaction.emoji === emoji
+            ? { ...reaction, count: reaction.count - 1, reactedByMe: false }
+            : reaction,
+        )
+        : previousReactions.filter((reaction) => reaction.emoji !== emoji)
+      : currentReaction
+        ? previousReactions.map((reaction) =>
+          reaction.emoji === emoji
+            ? { ...reaction, count: reaction.count + 1, reactedByMe: true }
+            : reaction,
+        )
+        : [...previousReactions, { emoji, count: 1, reactedByMe: true }];
+    setMessages((current) => current.map((item) =>
+      item.id === messageId ? { ...item, reactions: nextReactions } : item,
+    ));
     try {
       await apiRequest(`/api/chat/messages/${encodeURIComponent(messageId)}/reactions`, {
         method: "POST",
         body: JSON.stringify({ emoji }),
       });
-      const result = await apiRequest<{ messages: ChatMessage[] }>(
-        `/api/chat/conversations/${encodeURIComponent(conversationId)}/messages`,
-      );
-      if (activeConversationIdRef.current === conversationId) {
-        setMessages((current) => [
-          ...result.messages,
-          ...current.filter((message) =>
-            message.delivery === "sending" && message.localConversationId === conversationId,
-          ),
-        ]);
-      }
     } catch (reason) {
+      setMessages((current) => current.map((item) =>
+        item.id === messageId ? { ...item, reactions: previousReactions } : item,
+      ));
       setError(reason instanceof Error ? reason.message : "Your reaction could not be saved.");
     }
   }
 
   function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (
+      chatSettings.enterIsSend &&
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.nativeEvent.isComposing
+    ) {
       event.preventDefault();
       event.currentTarget.form?.requestSubmit();
     }
@@ -1101,7 +1641,19 @@ export default function ChatPage() {
   }
 
   if (loading) {
-    return <section className="content-page"><p role="status">Loading community chat…</p></section>;
+    return (
+      <section className="content-page chat-page chat-loading" role="status" aria-label="Loading community chat">
+        <div className="chat-skeleton-heading" />
+        <div className="chat-skeleton-layout">
+          <div className="chat-skeleton-sidebar">
+            {[0, 1, 2, 3].map((item) => <i key={item} />)}
+          </div>
+          <div className="chat-skeleton-messages">
+            <i /><i /><i />
+          </div>
+        </div>
+      </section>
+    );
   }
   if (!user) {
     return (
@@ -1116,7 +1668,7 @@ export default function ChatPage() {
   }
 
   return (
-    <section className={`content-page chat-page chat-theme-${chatTheme}`}>
+    <section className={`content-page chat-page chat-theme-${chatTheme} chat-appearance-${appearanceMode} chat-font-${chatSettings.fontSize} chat-wallpaper-${chatSettings.wallpaper}`}>
       <div className="page-heading">
         <p className="eyebrow">Donor Mate · Community</p>
         <h1>Talk, support, connect.</h1>
@@ -1130,9 +1682,56 @@ export default function ChatPage() {
             <span className={live ? "chat-live-status" : ""}>
               <i aria-hidden="true" />{live ? "Live" : "Reconnecting…"}
             </span>
+            <div className="chat-menu-wrap" ref={chatMenuRef}>
+              <button
+                className="chat-menu-trigger"
+                type="button"
+                aria-label="Chat options"
+                aria-haspopup="menu"
+                aria-expanded={chatMenuOpen}
+                onClick={() => setChatMenuOpen((open) => !open)}
+              >
+                <span aria-hidden="true">⋮</span>
+              </button>
+              {chatMenuOpen && (
+                <div className="chat-menu" role="menu" aria-label="Chat options">
+                  <button type="button" role="menuitem" onClick={() => openCreateChat("group")}>
+                    New Group
+                  </button>
+                  <button type="button" role="menuitem" onClick={() => openCreateChat("community")}>
+                    New Community
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setChatMenuOpen(false);
+                      openChatSettings();
+                    }}
+                  >
+                    Settings
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
+          <label className="visually-hidden" htmlFor="chat-conversation-search">Search conversations</label>
+          <input
+            id="chat-conversation-search"
+            className="chat-conversation-search"
+            value={conversationFilter}
+            onChange={(event) => setConversationFilter(event.target.value)}
+            placeholder="Search conversations"
+            maxLength={60}
+          />
           <div className="chat-conversation-list">
-            {conversations.map((conversation) => (
+            {conversations
+              .filter((conversation) =>
+                `${conversation.name} ${conversation.lastMessage ?? ""}`
+                  .toLowerCase()
+                  .includes(conversationFilter.trim().toLowerCase()),
+              )
+              .map((conversation) => (
               <button
                 className={`chat-conversation ${activeId === conversation.id ? "chat-conversation-active" : ""}`}
                 key={conversation.id}
@@ -1145,7 +1744,8 @@ export default function ChatPage() {
               >
                 <ChatAvatar
                   label={conversation.name}
-                  isCommunity={conversation.kind === "community"}
+                  icon={conversation.icon}
+                  isCommunity={conversation.kind !== "direct"}
                   avatarUrl={conversation.otherHasAvatar
                     ? `/api/chat/users/${encodeURIComponent(conversation.otherUserId ?? "")}/avatar`
                     : null}
@@ -1229,55 +1829,14 @@ export default function ChatPage() {
               )) : <p className="chat-status-empty">No recent statuses. Share the first one.</p>}
             </div>
           </details>
-          <div className="chat-settings">
-            <details className="chat-profile-settings">
-              <summary>Profile settings</summary>
-              <input
-                ref={avatarInputRef}
-                className="visually-hidden"
-                type="file"
-                accept="image/jpeg,image/png,image/webp"
-                aria-label="Choose profile photo"
-                onChange={(event) => void saveProfileAvatar(event)}
-              />
-              <div>
-                <ChatAvatar label={user.name} avatarUrl={profileAvatarUrl} />
-                <span><b>{user.name}</b><small>Your private chat profile</small></span>
-                <button
-                  className="chat-tool-button"
-                  type="button"
-                  onClick={() => avatarInputRef.current?.click()}
-                >
-                  Upload photo
-                </button>
-              </div>
-            </details>
-            <fieldset className="chat-theme-settings">
-              <legend>Chat appearance</legend>
-              <div className="chat-theme-picker" role="group" aria-label="Choose chat colors">
-                {chatThemes.map((option) => (
-                  <button
-                    className={`chat-theme-choice chat-theme-choice-${option.id}`}
-                    key={option.id}
-                    type="button"
-                    aria-pressed={chatTheme === option.id}
-                    onClick={() => void updateChatTheme(option.id)}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
-            </fieldset>
-            <small className="chat-notification-status" role="status">
-              {notificationPermission === "granted"
-                ? "Message notifications are enabled when you are away from this tab."
-                : notificationPermission === "denied"
-                  ? "Allow notifications for Donor Mate in your browser site settings."
-                  : notificationPermission === "unsupported"
-                    ? "This browser does not support desktop notifications."
-                    : "Choose whether to receive new-message notifications."}
-            </small>
-          </div>
+          <input
+            ref={avatarInputRef}
+            className="visually-hidden"
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            aria-label="Choose profile photo"
+            onChange={(event) => void saveProfileAvatar(event)}
+          />
           <details className="chat-rules">
             <summary>Community guidelines</summary>
             <ul>
@@ -1342,7 +1901,8 @@ export default function ChatPage() {
                 </button>
                 <ChatAvatar
                   label={activeConversation.name}
-                  isCommunity={activeConversation.kind === "community"}
+                  icon={activeConversation.icon}
+                  isCommunity={activeConversation.kind !== "direct"}
                   avatarUrl={activeConversation.otherHasAvatar
                     ? `/api/chat/users/${encodeURIComponent(activeConversation.otherUserId ?? "")}/avatar`
                     : null}
@@ -1352,7 +1912,7 @@ export default function ChatPage() {
                   <small className="chat-presence-line">
                     <i
                       className={
-                        (activeConversation.kind === "community"
+                        (activeConversation.kind !== "direct"
                           ? presence.onlineCount > 0
                           : presence.otherOnline)
                           ? "chat-presence-online"
@@ -1360,14 +1920,14 @@ export default function ChatPage() {
                       }
                       aria-hidden="true"
                     />
-                    {activeConversation.kind === "community"
-                      ? `${activeConversation.topic ?? "Community room"} · ${presence.onlineCount} online`
+                    {activeConversation.kind !== "direct"
+                      ? `${activeConversation.topic ?? (activeConversation.kind === "group" ? "Group chat" : "Community")} · ${presence.onlineCount} online`
                       : presence.otherOnline ? "Online" : formatLastSeen(presence.otherLastSeenAt)}
                     {" · "}{live ? "Live" : "Reconnecting…"}
                   </small>
                 </span>
                 <div className="chat-header-actions">
-                  {activeConversation.kind === "community" && (
+                  {activeConversation.kind !== "direct" && (
                     <button
                       className="button button-outline button-small"
                       type="button"
@@ -1396,7 +1956,7 @@ export default function ChatPage() {
                   )}
                 </div>
               </header>
-              {activeConversation.kind === "community" && (
+              {isDefaultCommunityRoom && (
                 <div className="chat-community-bar" role="tablist" aria-label="Community channels">
                   {communityChannels.map((channel) => (
                     <button
@@ -1416,7 +1976,7 @@ export default function ChatPage() {
                   ))}
                 </div>
               )}
-              {activeConversation.kind === "community" && (
+              {isDefaultCommunityRoom && (
                 <div className="chat-community-overview">
                   <div className="chat-community-card">
                     <span className="chat-community-card-label">Community pulse</span>
@@ -1434,7 +1994,7 @@ export default function ChatPage() {
                   </div>
                 </div>
               )}
-              {activeConversation.kind === "community" && communityAnnouncements.length > 0 && (
+              {isDefaultCommunityRoom && communityAnnouncements.length > 0 && (
                 <div className="chat-announcement-banner" aria-live="polite">
                   <b>Announcements</b>
                   <ul>
@@ -1484,18 +2044,32 @@ export default function ChatPage() {
                   ))}
                 </div>
               )}
-              <div className="chat-message-list" aria-live="polite">
-                {messages.length ? messages.map((message) => (
+              <div className="chat-message-list" aria-live="polite" onScroll={handleMessageListScroll}>
+                {loadingOlderMessages && (
+                  <p className="chat-loading-older" role="status">Loading earlier messages…</p>
+                )}
+                {messages.length ? messages.map((message, index) => {
+                  const dateLabel = formatMessageDate(message.created_at);
+                  const previous = messages[index - 1];
+                  const previousDateLabel = previous ? formatMessageDate(previous.created_at) : null;
+                  return (
+                  <Fragment key={message.id}>
+                  {dateLabel !== previousDateLabel && (
+                    <div className="chat-date-separator"><span>{dateLabel}</span></div>
+                  )}
                   <article
                     className={`chat-message ${message.sender_id === user._id ? "chat-message-own" : ""}`}
-                    key={message.id}
                     id={`chat-message-${message.id}`}
                     data-message-id={message.id}
                   >
                     <div className="chat-message-meta">
                       <b>{message.sender_id === user._id ? "You" : message.sender_name}</b>
                       <time dateTime={message.created_at}>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
-                      {message.delivery && <small className="chat-message-delivery">Sending…</small>}
+                      {message.delivery === "sending" && (
+                        <small className="chat-message-delivery" aria-label="Sending">
+                          <span aria-hidden="true">◷</span> Sending…
+                        </small>
+                      )}
                       {message.sender_id === user._id && !message.delivery && (
                         <span
                           className={`chat-message-receipt chat-message-receipt-${message.delivery_status ?? "sent"}`}
@@ -1523,7 +2097,17 @@ export default function ChatPage() {
                       </blockquote>
                     )}
                     {message.body && <p>{message.body}</p>}
-                    {message.attachment_type === "image" && !message.delivery && (
+                    {message.attachment_type && !message.delivery && !shouldAutoDownloadMedia(chatSettings.autoDownloadMedia) && (
+                      <a
+                        className="chat-media-manual"
+                        href={`/api/chat/messages/${encodeURIComponent(message.id)}/media`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Load {message.attachment_type} attachment
+                      </a>
+                    )}
+                    {message.attachment_type === "image" && !message.delivery && shouldAutoDownloadMedia(chatSettings.autoDownloadMedia) && (
                       <a
                         className="chat-image-link"
                         href={`/api/chat/messages/${encodeURIComponent(message.id)}/media`}
@@ -1539,7 +2123,7 @@ export default function ChatPage() {
                         />
                       </a>
                     )}
-                    {message.attachment_type === "audio" && !message.delivery && (
+                    {message.attachment_type === "audio" && !message.delivery && shouldAutoDownloadMedia(chatSettings.autoDownloadMedia) && (
                       <audio
                         className="chat-audio-message"
                         controls
@@ -1548,7 +2132,7 @@ export default function ChatPage() {
                         aria-label={`Voice message from ${message.sender_name}`}
                       />
                     )}
-                    {message.attachment_type === "video" && !message.delivery && (
+                    {message.attachment_type === "video" && !message.delivery && shouldAutoDownloadMedia(chatSettings.autoDownloadMedia) && (
                       <video
                         className="chat-video-message"
                         controls
@@ -1559,10 +2143,17 @@ export default function ChatPage() {
                     )}
                     {message.delivery && message.attachment_type && (
                       <small className="chat-message-delivery">
-                        Sending {message.attachment_type === "image"
+                        {message.delivery === "failed" ? "Failed to send" : "Sending"}{" "}
+                        {message.attachment_type === "image"
                           ? "image"
                           : message.attachment_type === "video" ? "video" : "voice note"}…
                       </small>
+                    )}
+                    {message.delivery === "failed" && (
+                      <div className="chat-message-failed" role="status">
+                        <span>Message not sent</span>
+                        <button type="button" onClick={() => void retryPendingMessage(message)}>Retry</button>
+                      </div>
                     )}
                     <div className="chat-reactions" aria-label="React to message">
                       {quickReactions.map((emoji) => {
@@ -1614,7 +2205,9 @@ export default function ChatPage() {
                       </button>
                     )}
                   </article>
-                )) : (
+                  </Fragment>
+                  );
+                }) : (
                   <div className="chat-empty">
                     <b>No messages yet</b>
                     <p>Start with a kind hello. Avoid sharing phone numbers, addresses, or detailed medical information here.</p>
@@ -1624,6 +2217,19 @@ export default function ChatPage() {
                   <p className="chat-typing-indicator" role="status">
                     {presence.typingMembers.join(", ")} {presence.typingMembers.length === 1 ? "is" : "are"} typing…
                   </p>
+                )}
+                {showScrollToBottom && (
+                  <button
+                    className="chat-scroll-bottom"
+                    type="button"
+                    onClick={() => {
+                      shouldAutoScrollRef.current = true;
+                      bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+                      setShowScrollToBottom(false);
+                    }}
+                  >
+                    ↓ New messages
+                  </button>
                 )}
                 <div ref={bottomRef} />
               </div>
@@ -1757,7 +2363,10 @@ export default function ChatPage() {
                 <button className="button button-primary" type="submit" disabled={sending || (!messageBody.trim() && !selectedAttachment)}>
                   {sending ? "Sending…" : "Send"}
                 </button>
-                <small>Enter to send · Shift + Enter for a new line. Keep personal and medical details private.</small>
+                <small>
+                  {chatSettings.enterIsSend ? "Enter to send · Shift + Enter for a new line." : "Enter for a new line · use Send to submit."}
+                  {" "}Keep personal and medical details private.
+                </small>
               </form>
             </>
           ) : (
@@ -1797,6 +2406,409 @@ export default function ChatPage() {
               >
                 Turn on notifications
               </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {createChatKind && (
+        <div
+          className="chat-dialog-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setCreateChatKind(null);
+          }}
+        >
+          <section
+            className="chat-create-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="chat-create-title"
+          >
+            <button
+              className="chat-dialog-close"
+              type="button"
+              aria-label="Close"
+              onClick={() => setCreateChatKind(null)}
+            >
+              ×
+            </button>
+            <h2 id="chat-create-title">
+              {createChatKind === "group" ? "Create a group" : "Create a community"}
+            </h2>
+            <p>
+              {createChatKind === "group"
+                ? "Only the members you select can see this group."
+                : "This community will be visible to all signed-in members."}
+            </p>
+            <form onSubmit={createChat}>
+              <label>
+                Name
+                <input
+                  autoFocus
+                  required
+                  minLength={2}
+                  maxLength={60}
+                  value={newChatName}
+                  onChange={(event) => setNewChatName(event.currentTarget.value)}
+                />
+              </label>
+              <label>
+                Description
+                <textarea
+                  maxLength={500}
+                  rows={3}
+                  value={newChatDescription}
+                  onChange={(event) => setNewChatDescription(event.currentTarget.value)}
+                />
+              </label>
+              <label>
+                Icon (optional)
+                <input
+                  maxLength={8}
+                  value={newChatIcon}
+                  onChange={(event) => setNewChatIcon(event.currentTarget.value)}
+                  placeholder="For example, 🩸"
+                />
+              </label>
+              {createChatKind === "group" && (
+                <div className="chat-group-member-picker">
+                  <label htmlFor="chat-group-member-search">Select members</label>
+                  <div className="chat-group-member-search">
+                    <input
+                      id="chat-group-member-search"
+                      minLength={2}
+                      value={groupMemberSearch}
+                      onChange={(event) => setGroupMemberSearch(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          void searchGroupMembers();
+                        }
+                      }}
+                      placeholder="Search by name"
+                    />
+                    <button
+                      className="button button-outline button-small"
+                      type="button"
+                      onClick={() => void searchGroupMembers()}
+                    >
+                      Search
+                    </button>
+                  </div>
+                  {selectedGroupMembers.length > 0 && (
+                    <ul aria-label="Selected members">
+                      {selectedGroupMembers.map((member) => (
+                        <li key={member.id}>
+                          <span>{member.name}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${member.name}`}
+                            onClick={() => {
+                              setSelectedGroupMembers((current) =>
+                                current.filter((selected) => selected.id !== member.id),
+                              );
+                              setGroupMemberResults((current) => [...current, member]);
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {groupMemberResults.length > 0 && (
+                    <ul aria-label="Available members">
+                      {groupMemberResults.map((member) => (
+                        <li key={member.id}>
+                          <span>{member.name}</span>
+                          <button
+                            type="button"
+                            disabled={selectedGroupMembers.length >= 49}
+                            onClick={() => {
+                              setSelectedGroupMembers((current) => [...current, member]);
+                              setGroupMemberResults((current) =>
+                                current.filter((result) => result.id !== member.id),
+                              );
+                            }}
+                          >
+                            Add
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <small>{selectedGroupMembers.length}/49 members selected</small>
+                </div>
+              )}
+              <div className="chat-dialog-actions">
+                <button
+                  className="button button-outline"
+                  type="button"
+                  onClick={() => setCreateChatKind(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  className="button button-primary"
+                  type="submit"
+                  disabled={creatingChat || (createChatKind === "group" && !selectedGroupMembers.length)}
+                >
+                  {creatingChat ? "Creating…" : "Create"}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+      {settingsOpen && (
+        <div
+          className="chat-settings-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setSettingsOpen(false);
+          }}
+        >
+          <section
+            className="chat-settings-screen"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="chat-settings-title"
+          >
+            <header>
+              <h2 id="chat-settings-title">Settings</h2>
+              <button
+                className="chat-dialog-close"
+                type="button"
+                aria-label="Close settings"
+                onClick={() => setSettingsOpen(false)}
+              >
+                ×
+              </button>
+            </header>
+            <div className="chat-settings-layout">
+              <nav className="chat-settings-nav" aria-label="Settings sections">
+                {(["Account", "Privacy", "Chats", "Data", "Appearance", "Notifications"] as const).map((section) => (
+                  <button
+                    key={section}
+                    type="button"
+                    aria-current={settingsSection === section ? "page" : undefined}
+                    onClick={() => {
+                      setSettingsSection(section);
+                      if (section === "Data") {
+                        void loadStorageUsage().catch((reason: unknown) => {
+                          setError(reason instanceof Error ? reason.message : "Storage usage could not be loaded.");
+                        });
+                      }
+                    }}
+                  >
+                    {section}
+                  </button>
+                ))}
+              </nav>
+              <div className="chat-settings-detail">
+                {settingsSection === "Account" && (
+                  <div className="chat-settings-section">
+                    <h3>Account</h3>
+                    <div className="chat-account-summary">
+                      <ChatAvatar label={user.name} avatarUrl={profileAvatarUrl} />
+                      <div><b>{user.name}</b><small>{user.email}</small><small>{user.phone || "Phone not provided"}</small></div>
+                      <button className="chat-tool-button" type="button" onClick={() => avatarInputRef.current?.click()}>
+                        Profile photo
+                      </button>
+                    </div>
+                    <label className="chat-settings-field">
+                      About
+                      <textarea
+                        rows={3}
+                        maxLength={300}
+                        value={aboutDraft}
+                        onChange={(event) => setAboutDraft(event.currentTarget.value)}
+                      />
+                    </label>
+                    <button
+                      className="button button-outline button-small"
+                      type="button"
+                      onClick={() => void updateUserSettings({ about: aboutDraft.trim() })}
+                    >
+                      Save about
+                    </button>
+                    <button className="button button-outline button-small" type="button" onClick={() => void logoutFromSettings()}>
+                      Log out
+                    </button>
+                    <form className="chat-delete-account" onSubmit={deleteAccountFromSettings}>
+                      <h4>Delete account</h4>
+                      <p>This permanently deletes your account, owned blood requests, chat messages and media.</p>
+                      <label className="chat-settings-field">
+                        Current password
+                        <input
+                          type="password"
+                          autoComplete="current-password"
+                          value={accountPassword}
+                          onChange={(event) => setAccountPassword(event.currentTarget.value)}
+                          required
+                        />
+                      </label>
+                      <label className="chat-settings-field">
+                        Type DELETE to confirm
+                        <input
+                          value={deleteConfirmation}
+                          onChange={(event) => setDeleteConfirmation(event.currentTarget.value)}
+                          required
+                        />
+                      </label>
+                      <button className="button button-danger" type="submit" disabled={deletingAccount}>
+                        {deletingAccount ? "Deleting…" : "Permanently delete account"}
+                      </button>
+                    </form>
+                  </div>
+                )}
+                {settingsSection === "Privacy" && (
+                  <div className="chat-settings-section">
+                    <h3>Privacy</h3>
+                    <label className="chat-preference-toggle">
+                      <input type="checkbox" checked={showOnline} onChange={(event) => void updateShowOnline(event.currentTarget.checked)} />
+                      <span><b>Last seen and online</b><small>Let members see your online status and last seen</small></span>
+                    </label>
+                    <label className="chat-settings-field">
+                      Profile photo visibility
+                      <select
+                        value={chatSettings.profilePhotoVisibility}
+                        onChange={(event) => void updateUserSettings({ profilePhotoVisibility: event.currentTarget.value as UserChatSettings["profilePhotoVisibility"] })}
+                      >
+                        <option value="everyone">Everyone</option>
+                        <option value="nobody">Nobody</option>
+                      </select>
+                    </label>
+                    <label className="chat-settings-field">
+                      About visibility
+                      <select
+                        value={chatSettings.aboutVisibility}
+                        onChange={(event) => void updateUserSettings({ aboutVisibility: event.currentTarget.value as UserChatSettings["aboutVisibility"] })}
+                      >
+                        <option value="everyone">Everyone</option>
+                        <option value="nobody">Nobody</option>
+                      </select>
+                    </label>
+                    <label className="chat-preference-toggle">
+                      <input type="checkbox" checked={readReceiptsEnabled} onChange={(event) => void updateReadReceipts(event.currentTarget.checked)} />
+                      <span><b>Read receipts</b><small>Share when you have read messages</small></span>
+                    </label>
+                    <h4>Blocked contacts</h4>
+                    {blockedUsers.length ? blockedUsers.map((member) => (
+                      <div className="chat-blocked-contact" key={member.id}>
+                        <span>{member.name}</span>
+                        <button type="button" onClick={() => void unblockMember(member.id)}>Unblock</button>
+                      </div>
+                    )) : <p>No blocked contacts.</p>}
+                  </div>
+                )}
+                {settingsSection === "Chats" && (
+                  <div className="chat-settings-section">
+                    <h3>Chats</h3>
+                    <label className="chat-settings-field">
+                      Wallpaper
+                      <select
+                        value={chatSettings.wallpaper}
+                        onChange={(event) => void updateUserSettings({ wallpaper: event.currentTarget.value as UserChatSettings["wallpaper"] })}
+                      >
+                        <option value="default">Default</option>
+                        <option value="warm">Warm</option>
+                        <option value="calm">Calm</option>
+                        <option value="mint">Mint</option>
+                      </select>
+                    </label>
+                    <label className="chat-settings-field">
+                      Font size
+                      <select
+                        value={chatSettings.fontSize}
+                        onChange={(event) => void updateUserSettings({ fontSize: event.currentTarget.value as UserChatSettings["fontSize"] })}
+                      >
+                        <option value="small">Small</option>
+                        <option value="medium">Medium</option>
+                        <option value="large">Large</option>
+                      </select>
+                    </label>
+                    <label className="chat-preference-toggle">
+                      <input type="checkbox" checked={chatSettings.enterIsSend} onChange={(event) => void updateUserSettings({ enterIsSend: event.currentTarget.checked })} />
+                      <span><b>Enter is send</b><small>Use Shift + Enter for a new line</small></span>
+                    </label>
+                    <button className="button button-outline button-small" type="button" onClick={exportLoadedMessages}>
+                      Export loaded messages
+                    </button>
+                  </div>
+                )}
+                {settingsSection === "Data" && (
+                  <div className="chat-settings-section">
+                    <h3>Data and storage</h3>
+                    <p>Chat attachments use about {(storageUsageBytes / (1024 * 1024)).toFixed(1)} MB of your account storage.</p>
+                    <label className="chat-settings-field">
+                      Auto-download media
+                      <select
+                        value={chatSettings.autoDownloadMedia}
+                        onChange={(event) => void updateUserSettings({ autoDownloadMedia: event.currentTarget.value as UserChatSettings["autoDownloadMedia"] })}
+                      >
+                        <option value="never">Never (load manually)</option>
+                        <option value="wifi">Wi-Fi</option>
+                        <option value="always">Always</option>
+                      </select>
+                    </label>
+                    <button className="button button-outline button-small" type="button" onClick={() => void clearChatCache()}>
+                      Clear cached website data
+                    </button>
+                    <button className="button button-outline button-small" type="button" onClick={() => void loadStorageUsage()}>
+                      Refresh storage usage
+                    </button>
+                  </div>
+                )}
+                {settingsSection === "Appearance" && (
+                  <div className="chat-settings-section">
+                    <h3>Appearance</h3>
+                    <fieldset className="chat-theme-settings">
+                      <legend>Chat color</legend>
+                      <div className="chat-theme-picker" role="group" aria-label="Choose chat colors">
+                        {chatThemes.map((option) => (
+                          <button
+                            className={`chat-theme-choice chat-theme-choice-${option.id}`}
+                            key={option.id}
+                            type="button"
+                            aria-pressed={chatTheme === option.id}
+                            onClick={() => void updateChatTheme(option.id)}
+                          >
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                    </fieldset>
+                    <label className="chat-settings-field">
+                      Theme
+                      <select
+                        value={appearanceMode}
+                        onChange={(event) => void updateAppearanceMode(event.currentTarget.value as AppearanceMode)}
+                      >
+                        <option value="light">Light</option>
+                        <option value="dark">Dark</option>
+                        <option value="system">System</option>
+                      </select>
+                    </label>
+                  </div>
+                )}
+                {settingsSection === "Notifications" && (
+                  <div className="chat-settings-section">
+                    <h3>Notifications</h3>
+                    <label className="chat-preference-toggle">
+                      <input type="checkbox" checked={chatSettings.messageNotifications} onChange={(event) => void updateUserSettings({ messageNotifications: event.currentTarget.checked })} />
+                      <span><b>Message notifications</b><small>Show browser notifications for new messages</small></span>
+                    </label>
+                    <label className="chat-preference-toggle">
+                      <input type="checkbox" checked={chatSettings.notificationSound} onChange={(event) => void updateUserSettings({ notificationSound: event.currentTarget.checked })} />
+                      <span><b>Notification sound</b><small>Allow sound with browser notifications</small></span>
+                    </label>
+                    <label className="chat-preference-toggle">
+                      <input type="checkbox" checked={chatSettings.groupNotifications} onChange={(event) => void updateUserSettings({ groupNotifications: event.currentTarget.checked })} />
+                      <span><b>Group and community notifications</b><small>Include messages from groups and communities</small></span>
+                    </label>
+                    <p>{notificationPermission === "granted" ? "Browser notifications are allowed." : "Browser permission is controlled by your browser."}</p>
+                  </div>
+                )}
+              </div>
             </div>
           </section>
         </div>

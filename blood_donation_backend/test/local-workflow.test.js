@@ -250,7 +250,12 @@ if (!enabled) {
     assert.ok(conversationList.data.conversations.some((item) => item.id === "community"));
     const defaultChatPreferences = await call("/api/chat/preferences", { cookie: requesterCookie });
     assert.equal(defaultChatPreferences.data.theme, "rose");
-    assert.equal("showOnline" in defaultChatPreferences.data, false);
+    assert.equal(defaultChatPreferences.data.readReceiptsEnabled, true);
+    assert.equal(defaultChatPreferences.data.appearanceMode, "system");
+    assert.equal(defaultChatPreferences.data.showOnline, true);
+    const storageUsage = await call("/api/chat/storage", { cookie: requesterCookie });
+    assert.equal(storageUsage.response.status, 200, JSON.stringify(storageUsage.data));
+    assert.equal(typeof storageUsage.data.storageBytes, "number");
     const updatedChatTheme = await call("/api/chat/preferences", {
       method: "PATCH",
       cookie: requesterCookie,
@@ -259,18 +264,57 @@ if (!enabled) {
     assert.equal(updatedChatTheme.response.status, 200, JSON.stringify(updatedChatTheme.data));
     const persistedChatTheme = await call("/api/chat/preferences", { cookie: requesterCookie });
     assert.equal(persistedChatTheme.data.theme, "ocean");
+    const savedAppearance = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { appearanceMode: "dark", readReceiptsEnabled: false },
+    });
+    assert.equal(savedAppearance.response.status, 200);
+    const persistedAppearance = await call("/api/chat/preferences", { cookie: requesterCookie });
+    assert.equal(persistedAppearance.data.appearanceMode, "dark");
+    assert.equal(persistedAppearance.data.readReceiptsEnabled, false);
+    const restoredReadReceipts = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { readReceiptsEnabled: true },
+    });
+    assert.equal(restoredReadReceipts.response.status, 200);
     const invalidChatTheme = await call("/api/chat/preferences", {
       method: "PATCH",
       cookie: requesterCookie,
       body: { theme: "wallpaper-url" },
     });
     assert.equal(invalidChatTheme.response.status, 400);
-    const obsoletePresencePreference = await call("/api/chat/preferences", {
+    const savedChatSettings = await call("/api/chat/preferences", {
       method: "PATCH",
       cookie: requesterCookie,
-      body: { showOnline: false },
+      body: {
+        showOnline: false,
+        settings: {
+          about: "Local workflow member",
+          fontSize: "large",
+          enterIsSend: false,
+        },
+      },
     });
-    assert.equal(obsoletePresencePreference.response.status, 400);
+    assert.equal(savedChatSettings.response.status, 200);
+    const persistedChatSettings = await call("/api/chat/preferences", { cookie: requesterCookie });
+    assert.equal(persistedChatSettings.data.showOnline, false);
+    assert.equal(persistedChatSettings.data.settings.about, "Local workflow member");
+    assert.equal(persistedChatSettings.data.settings.fontSize, "large");
+    assert.equal(persistedChatSettings.data.settings.enterIsSend, false);
+    const invalidChatSettings = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { settings: { arbitraryKey: true } },
+    });
+    assert.equal(invalidChatSettings.response.status, 400);
+    const restoredPresence = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: requesterCookie,
+      body: { showOnline: true },
+    });
+    assert.equal(restoredPresence.response.status, 200);
     const memberSearch = await call("/api/chat/users?q=Local%20Donor", { cookie: requesterCookie });
     assert.equal(memberSearch.response.status, 200, JSON.stringify(memberSearch.data));
     assert.equal(memberSearch.data.users[0].id, donorId);
@@ -282,6 +326,45 @@ if (!enabled) {
       body: { userId: donorId },
     });
     assert.equal(direct.response.status, 200, JSON.stringify(direct.data));
+    const group = await call("/api/chat/groups", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: {
+        name: "Local workflow group",
+        description: "A private group for the test.",
+        icon: "🩸",
+        memberIds: [donorId],
+      },
+    });
+    assert.equal(group.response.status, 201, JSON.stringify(group.data));
+    const groupMembers = await call("/api/chat/conversations", { cookie: donorCookie });
+    assert.ok(groupMembers.data.conversations.some((item) => item.id === group.data.conversationId));
+    const nonMemberGroup = await call(
+      `/api/chat/conversations/${group.data.conversationId}/messages`,
+      { cookie: adminCookie },
+    );
+    assert.equal(nonMemberGroup.response.status, 404);
+    const groupMessage = await call(
+      `/api/chat/conversations/${group.data.conversationId}/messages`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { body: "Private group message." },
+      },
+    );
+    assert.equal(groupMessage.response.status, 201, JSON.stringify(groupMessage.data));
+    assert.equal(groupMessage.data.message.recipient_count, 1);
+    const community = await call("/api/chat/communities", {
+      method: "POST",
+      cookie: requesterCookie,
+      body: { name: "Open community", description: "Visible to all members.", icon: "🌱" },
+    });
+    assert.equal(community.response.status, 201, JSON.stringify(community.data));
+    const openCommunity = await call(
+      `/api/chat/conversations/${community.data.conversationId}/messages`,
+      { cookie: adminCookie },
+    );
+    assert.equal(openCommunity.response.status, 200, JSON.stringify(openCommunity.data));
     const requesterHeartbeat = await call("/api/chat/presence", {
       method: "POST",
       cookie: requesterCookie,
@@ -433,6 +516,15 @@ if (!enabled) {
       [followUpMessage.data.message.id],
     );
     assert.equal(incrementalMessages.data.latestMessageId, followUpMessage.data.message.id);
+    const olderMessages = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages?before=${encodeURIComponent(followUpMessage.data.message.id)}`,
+      { cookie: requesterCookie },
+    );
+    assert.deepEqual(
+      olderMessages.data.messages.map((message) => message.id),
+      [directMessage.data.message.id],
+    );
+    assert.equal(olderMessages.data.hasMore, false);
     const invalidCursorMessages = await call(
       `/api/chat/conversations/${direct.data.conversationId}/messages?after=missing-message`,
       { cookie: requesterCookie },
@@ -449,6 +541,63 @@ if (!enabled) {
       { cookie: donorCookie },
     );
     assert.equal(donorDirectMessages.data.messages[0].body, "Hello from the private chat test.");
+    const requesterReceipt = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    const unreadReceipt = requesterReceipt.data.messages.find(
+      (message) => message.id === directMessage.data.message.id,
+    );
+    assert.equal(unreadReceipt.delivery_status, "delivered");
+    assert.equal(unreadReceipt.read_count, 0, "fetching a conversation alone must not mark every message read");
+    const senderEventsController = new AbortController();
+    const senderEventsResponse = await fetch(`${baseUrl}/api/chat/events`, {
+      headers: { cookie: requesterCookie },
+      signal: senderEventsController.signal,
+    });
+    assert.equal(senderEventsResponse.status, 200);
+    const senderEventsReader = senderEventsResponse.body.getReader();
+    const senderEventsDecoder = new TextDecoder();
+    let senderEventBuffer = "";
+    const readSenderEvent = async () => {
+      while (!senderEventBuffer.includes("\n\n")) {
+        const { done, value } = await senderEventsReader.read();
+        assert.equal(done, false, "sender live stream should remain open");
+        senderEventBuffer += senderEventsDecoder.decode(value, { stream: true });
+      }
+      const delimiter = senderEventBuffer.indexOf("\n\n");
+      const event = senderEventBuffer.slice(0, delimiter);
+      senderEventBuffer = senderEventBuffer.slice(delimiter + 2);
+      return event;
+    };
+    assert.match(await readSenderEvent(), /event: ready/);
+    const senderReadUpdate = readSenderEvent();
+    let readEventTimeout;
+    const readEventWithinOneSecond = Promise.race([
+      senderReadUpdate,
+      new Promise((_, reject) => {
+        readEventTimeout = setTimeout(
+          () => reject(new Error("Read receipt SSE update exceeded 1 second.")),
+          1000,
+        );
+      }),
+    ]).finally(() => clearTimeout(readEventTimeout));
+    const readStartedAt = Date.now();
+    const readDirectMessages = await call("/api/chat/messages/receipts/read", {
+      method: "POST",
+      cookie: donorCookie,
+      body: {
+        messageIds: donorDirectMessages.data.messages
+          .filter((message) => message.sender_id !== donorId)
+          .map((message) => message.id),
+      },
+    });
+    assert.equal(readDirectMessages.response.status, 200, JSON.stringify(readDirectMessages.data));
+    const readEvent = await readEventWithinOneSecond;
+    assert.ok(Date.now() - readStartedAt < 1000, "read receipt SSE update should arrive within one second");
+    assert.match(readEvent, /event: message/);
+    await senderEventsReader.cancel();
+    senderEventsController.abort();
     const donorRead = await call("/api/chat/conversations", { cookie: donorCookie });
     const readMarker = await getPool().query(
       "SELECT last_read_at FROM chat_conversation_reads WHERE conversation_id = $1 AND user_id = $2",
@@ -462,21 +611,6 @@ if (!enabled) {
       0,
       JSON.stringify({ unread: unreadDirect, readAt: readMarker.rows[0]?.last_read_at }),
     );
-    const requesterReceipt = await call(
-      `/api/chat/conversations/${direct.data.conversationId}/messages`,
-      { cookie: requesterCookie },
-    );
-    const unreadReceipt = requesterReceipt.data.messages.find(
-      (message) => message.id === directMessage.data.message.id,
-    );
-    assert.equal(unreadReceipt.delivery_status, "delivered");
-    assert.equal(unreadReceipt.read_count, 0, "fetching a conversation alone must not mark every message read");
-    const markedDirectMessageRead = await call("/api/chat/messages/receipts/read", {
-      method: "POST",
-      cookie: donorCookie,
-      body: { messageIds: [directMessage.data.message.id] },
-    });
-    assert.equal(markedDirectMessageRead.response.status, 200);
     const requesterReadReceipt = await call(
       `/api/chat/conversations/${direct.data.conversationId}/messages`,
       { cookie: requesterCookie },
@@ -490,6 +624,50 @@ if (!enabled) {
       requesterReadReceipt.data.messages.find((message) => message.id === directMessage.data.message.id).delivery_status,
       "read",
     );
+    const disabledReadReceipts = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: donorCookie,
+      body: { readReceiptsEnabled: false },
+    });
+    assert.equal(disabledReadReceipts.response.status, 200);
+    const hiddenHistoricalReceipt = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    const hiddenHistoricalMessage = hiddenHistoricalReceipt.data.messages.find(
+      (message) => message.id === directMessage.data.message.id,
+    );
+    assert.equal(hiddenHistoricalMessage.read_count, 0);
+    assert.equal(hiddenHistoricalMessage.delivery_status, "delivered");
+    const privacyMessage = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { body: "This message should not show a read receipt." },
+      },
+    );
+    assert.equal(privacyMessage.response.status, 201);
+    const privacyReadAttempt = await call("/api/chat/messages/receipts/read", {
+      method: "POST",
+      cookie: donorCookie,
+      body: { messageIds: [privacyMessage.data.message.id] },
+    });
+    assert.equal(privacyReadAttempt.data.updatedCount, 0);
+    const privacyReceipt = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      { cookie: requesterCookie },
+    );
+    assert.equal(
+      privacyReceipt.data.messages.find((message) => message.id === privacyMessage.data.message.id).read_count,
+      0,
+    );
+    const enabledReadReceipts = await call("/api/chat/preferences", {
+      method: "PATCH",
+      cookie: donorCookie,
+      body: { readReceiptsEnabled: true },
+    });
+    assert.equal(enabledReadReceipts.response.status, 200);
 
     const offlineMessage = await call(
       `/api/chat/conversations/${direct.data.conversationId}/messages`,
@@ -644,6 +822,10 @@ if (!enabled) {
       body: { messageIds: [communityMessage.data.message.id] },
     });
     assert.equal(firstCommunityRead.response.status, 200);
+    assert.equal(firstCommunityRead.data.updatedCount, 1, JSON.stringify({
+      receiptUserId: firstCommunityReceipt.user_id,
+      readResult: firstCommunityRead.data,
+    }));
     const partiallyReadCommunity = await call(
       "/api/chat/conversations/community/messages",
       { cookie: donorCookie },
@@ -655,12 +837,25 @@ if (!enabled) {
     assert.equal(partialCommunityReceipt.read_count, 1);
     const remainingCommunityReceipts = communityRecipients.rows.slice(1);
     for (const receipt of remainingCommunityReceipts) {
+      const readPreference = await getPool().query(
+        "SELECT read_receipts_enabled FROM chat_user_preferences WHERE user_id = $1",
+        [receipt.user_id],
+      );
+      assert.notEqual(readPreference.rows[0]?.read_receipts_enabled, false, JSON.stringify({
+        receiptUserId: receipt.user_id,
+        requesterId,
+        adminId,
+      }));
       const markedRead = await call("/api/chat/messages/receipts/read", {
         method: "POST",
         cookie: memberCookies.get(receipt.user_id),
         body: { messageIds: [communityMessage.data.message.id] },
       });
       assert.equal(markedRead.response.status, 200);
+      assert.equal(markedRead.data.updatedCount, 1, JSON.stringify({
+        receiptUserId: receipt.user_id,
+        readResult: markedRead.data,
+      }));
     }
     const fullyReadCommunity = await call(
       "/api/chat/conversations/community/messages",
@@ -739,6 +934,33 @@ if (!enabled) {
       [donorId],
     );
     assert.equal(suspendedDonor.rows[0].status, "suspended");
-    assert.equal(typeof requesterId, "string");
+    const unconfirmedDelete = await call("/api/auth/me", {
+      method: "DELETE",
+      cookie: requesterCookie,
+      body: { password: "local-workflow-password" },
+    });
+    assert.equal(unconfirmedDelete.response.status, 400);
+    const wrongPasswordDelete = await call("/api/auth/me", {
+      method: "DELETE",
+      cookie: requesterCookie,
+      body: { password: "incorrect-password", confirmation: "DELETE" },
+    });
+    assert.equal(wrongPasswordDelete.response.status, 403);
+    const deletedAccount = await call("/api/auth/me", {
+      method: "DELETE",
+      cookie: requesterCookie,
+      body: { password: "local-workflow-password", confirmation: "DELETE" },
+    });
+    assert.equal(deletedAccount.response.status, 200, JSON.stringify(deletedAccount.data));
+    const accountAfterDeletion = await getPool().query(
+      "SELECT id FROM users WHERE id = $1",
+      [requesterId],
+    );
+    assert.equal(accountAfterDeletion.rowCount, 0);
+    const ownedRequestsAfterDeletion = await getPool().query(
+      "SELECT id FROM blood_requests WHERE requested_by = $1",
+      [requesterId],
+    );
+    assert.equal(ownedRequestsAfterDeletion.rowCount, 0);
   });
 }

@@ -148,20 +148,76 @@ export const connectDB = async () => {
 
         CREATE TABLE IF NOT EXISTS chat_conversations (
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
-          kind TEXT NOT NULL CHECK (kind IN ('community', 'direct')),
+          kind TEXT NOT NULL CHECK (kind IN ('community', 'direct', 'group')),
           name TEXT,
           topic TEXT,
+          icon TEXT,
           created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
           participant_one_id TEXT REFERENCES users(id) ON DELETE CASCADE,
           participant_two_id TEXT REFERENCES users(id) ON DELETE CASCADE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           CHECK (
-            (kind = 'community' AND participant_one_id IS NULL AND participant_two_id IS NULL)
+            (kind IN ('community', 'group')
+              AND participant_one_id IS NULL AND participant_two_id IS NULL)
             OR (kind = 'direct' AND participant_one_id IS NOT NULL
                 AND participant_two_id IS NOT NULL AND participant_one_id <> participant_two_id)
           )
         );
         ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS topic TEXT;
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS icon TEXT;
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_conversations'::regclass
+              AND conname = 'chat_conversations_kind_check'
+              AND position('group' IN pg_get_constraintdef(oid)) = 0
+          ) THEN
+            ALTER TABLE chat_conversations DROP CONSTRAINT chat_conversations_kind_check;
+          END IF;
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_conversations'::regclass
+              AND conname = 'chat_conversations_kind_check'
+          ) THEN
+            ALTER TABLE chat_conversations
+              ADD CONSTRAINT chat_conversations_kind_check
+              CHECK (kind IN ('community', 'direct', 'group'));
+          END IF;
+          IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_conversations'::regclass
+              AND conname = 'chat_conversations_check'
+              AND position('group' IN pg_get_constraintdef(oid)) = 0
+          ) THEN
+            ALTER TABLE chat_conversations DROP CONSTRAINT chat_conversations_check;
+          END IF;
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_conversations'::regclass
+              AND conname = 'chat_conversations_check'
+          ) THEN
+            ALTER TABLE chat_conversations
+              ADD CONSTRAINT chat_conversations_check
+              CHECK (
+                (kind IN ('community', 'group')
+                  AND participant_one_id IS NULL AND participant_two_id IS NULL)
+                OR (kind = 'direct' AND participant_one_id IS NOT NULL
+                    AND participant_two_id IS NOT NULL
+                    AND participant_one_id <> participant_two_id)
+              );
+          END IF;
+        END
+        $$;
+        CREATE TABLE IF NOT EXISTS chat_conversation_members (
+          conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
+          joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (conversation_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS chat_conversation_members_user_idx
+          ON chat_conversation_members (user_id, conversation_id);
         INSERT INTO chat_conversations (id, kind, name)
         VALUES ('community', 'community', 'Community')
         ON CONFLICT (id) DO NOTHING;
@@ -347,13 +403,24 @@ export const connectDB = async () => {
         CREATE TABLE IF NOT EXISTS chat_user_preferences (
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
           show_online BOOLEAN NOT NULL DEFAULT true,
+          read_receipts_enabled BOOLEAN NOT NULL DEFAULT true,
           theme TEXT NOT NULL DEFAULT 'rose'
             CHECK (theme IN ('rose', 'ocean', 'meadow', 'lavender', 'sunset')),
+          appearance_mode TEXT NOT NULL DEFAULT 'system'
+            CHECK (appearance_mode IN ('light', 'dark', 'system')),
+          settings JSONB NOT NULL DEFAULT '{}'::jsonb,
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
         ALTER TABLE chat_user_preferences
           ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'rose'
           CHECK (theme IN ('rose', 'ocean', 'meadow', 'lavender', 'sunset'));
+        ALTER TABLE chat_user_preferences
+          ADD COLUMN IF NOT EXISTS read_receipts_enabled BOOLEAN NOT NULL DEFAULT true;
+        ALTER TABLE chat_user_preferences
+          ADD COLUMN IF NOT EXISTS appearance_mode TEXT NOT NULL DEFAULT 'system'
+          CHECK (appearance_mode IN ('light', 'dark', 'system'));
+        ALTER TABLE chat_user_preferences
+          ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'::jsonb;
 
         CREATE TABLE IF NOT EXISTS chat_presence (
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -404,6 +471,8 @@ export const connectDB = async () => {
           WHERE status = 'visible';
         CREATE INDEX IF NOT EXISTS chat_message_receipts_user_status_idx
           ON chat_message_receipts (user_id, delivery_status, message_id);
+        CREATE INDEX IF NOT EXISTS chat_message_receipts_message_status_idx
+          ON chat_message_receipts (message_id, delivery_status);
         CREATE INDEX IF NOT EXISTS chat_live_connections_active_idx
           ON chat_live_connections (user_id, conversation_id, expires_at);
         CREATE INDEX IF NOT EXISTS chat_statuses_user_expires_idx
