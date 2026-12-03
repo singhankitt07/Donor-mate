@@ -1657,6 +1657,10 @@ export const toggleChatReaction = async (req, res) => {
 };
 
 export const streamChatEvents = async (req, res) => {
+  if (process.env.VERCEL === "1") {
+    return res.status(204).end();
+  }
+
   try {
     const pool = getPool();
     let closed = false;

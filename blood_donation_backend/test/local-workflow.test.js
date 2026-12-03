@@ -541,6 +541,17 @@ if (!enabled) {
     assert.equal(directMessage.data.message.delivered_count, 1);
     assert.match(await readLiveEvent(), /event: message/);
     await liveReader.cancel();
+    const previousVercel = process.env.VERCEL;
+    process.env.VERCEL = "1";
+    try {
+      const serverlessEventsResponse = await fetch(`${baseUrl}/api/chat/events`, {
+        headers: { cookie: donorCookie },
+      });
+      assert.equal(serverlessEventsResponse.status, 204);
+    } finally {
+      if (previousVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = previousVercel;
+    }
     assert.equal(directMessage.data.message.sender_name, "Local Patient");
     const firstReaction = await call(
       `/api/chat/messages/${directMessage.data.message.id}/reactions`,
