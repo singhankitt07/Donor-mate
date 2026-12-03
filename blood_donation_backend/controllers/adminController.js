@@ -1,4 +1,5 @@
 import { getPool } from "../config/db.js";
+import { publishChatConversationUpdates } from "../services/chatRealtime.js";
 
 export const getAdminOverview = async (_req, res) => {
   try {
@@ -9,7 +10,7 @@ export const getAdminOverview = async (_req, res) => {
        WHERE status = 'open'
          AND expires_at <= (NOW() AT TIME ZONE 'Asia/Kolkata')`,
     );
-    const [pendingUsers, openRequests, safetyReports, chatReports, accounts, totals] = await Promise.all([
+    const [pendingUsers, openRequests, safetyReports, chatReports, supportThreads, accounts, totals] = await Promise.all([
       pool.query(
         `SELECT id, name, email, user_type, city, state, created_at
          FROM users
@@ -52,6 +53,30 @@ export const getAdminOverview = async (_req, res) => {
          LIMIT 50`,
       ),
       pool.query(
+        `SELECT conversation.id, conversation.support_status, conversation.created_at,
+                requester.id AS requester_id, requester.name AS requester_name,
+                latest.created_at AS last_message_at,
+                CASE
+                  WHEN latest.attachment_type = 'image' THEN 'Image'
+                  WHEN latest.attachment_type = 'audio' THEN 'Voice note'
+                  WHEN latest.attachment_type = 'video' THEN 'Video'
+                  ELSE latest.body
+                END AS last_message
+         FROM chat_conversations AS conversation
+         JOIN users AS requester ON requester.id = conversation.support_user_id
+         LEFT JOIN LATERAL (
+           SELECT body, attachment_type, created_at
+           FROM chat_messages
+           WHERE conversation_id = conversation.id AND status = 'visible'
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1
+         ) AS latest ON true
+         WHERE conversation.kind = 'support'
+         ORDER BY (conversation.support_status = 'open') DESC,
+                  COALESCE(latest.created_at, conversation.created_at) DESC
+         LIMIT 100`,
+      ),
+      pool.query(
         `SELECT id, name, email, phone, user_type, blood_group, city, state,
                 status, login_count, last_login_at, created_at
          FROM users
@@ -71,7 +96,9 @@ export const getAdminOverview = async (_req, res) => {
            (SELECT COALESCE(SUM(login_count), 0) FROM users) AS successful_logins,
            (SELECT COUNT(*) FROM users WHERE last_login_at >= NOW() - INTERVAL '30 days') AS recent_logins,
            (SELECT COUNT(*) FROM users WHERE user_type = 'Donor' AND available = true AND status = 'active' AND location_shared = true AND availability_confirmed_at >= NOW() - INTERVAL '30 days') AS available_donors,
-           (SELECT COUNT(*) FROM blood_requests WHERE status = 'open') AS open_requests`,
+           (SELECT COUNT(*) FROM blood_requests WHERE status = 'open') AS open_requests,
+           (SELECT COUNT(*) FROM chat_conversations
+            WHERE kind = 'support' AND support_status = 'open') AS open_support_threads`,
       ),
     ]);
     return res.status(200).json({
@@ -79,12 +106,39 @@ export const getAdminOverview = async (_req, res) => {
       openRequests: openRequests.rows,
       safetyReports: safetyReports.rows,
       chatReports: chatReports.rows,
+      supportThreads: supportThreads.rows,
       accounts: accounts.rows,
       totals: totals.rows[0],
     });
   } catch (error) {
     console.error("Admin Overview Error:", error.message);
     return res.status(500).json({ message: "Unable to load the admin dashboard." });
+  }
+};
+
+export const updateSupportConversation = async (req, res) => {
+  const { status } = req.body ?? {};
+  if (!["open", "resolved"].includes(status)) {
+    return res.status(400).json({ message: "Choose open or resolved for this support conversation." });
+  }
+  try {
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `UPDATE chat_conversations
+       SET support_status = $1
+       WHERE id = $2 AND kind = 'support'
+       RETURNING id, support_status`,
+      [status, req.params.conversationId],
+    );
+    if (!rows[0]) {
+      return res.status(404).json({ message: "Support conversation not found." });
+    }
+    await pool.query("SELECT pg_notify('chat_messages', $1)", [rows[0].id]);
+    await publishChatConversationUpdates(pool, [rows[0].id]);
+    return res.status(200).json({ conversation: rows[0] });
+  } catch (error) {
+    console.error("Update support conversation failed:", error.message);
+    return res.status(500).json({ message: "Unable to update the support conversation right now." });
   }
 };
 
@@ -101,6 +155,7 @@ export const updateChatReport = async (req, res) => {
   }
 
   let client;
+  let updatedConversationId;
   try {
     client = await getPool().connect();
     await client.query("BEGIN");
@@ -122,10 +177,14 @@ export const updateChatReport = async (req, res) => {
         await client.query("ROLLBACK");
         return res.status(400).json({ message: "This report is not about a message." });
       }
-      await client.query(
-        "UPDATE chat_messages SET status = 'hidden' WHERE id = $1",
+      const { rows: messageRows } = await client.query(
+        `UPDATE chat_messages
+         SET status = 'hidden'
+         WHERE id = $1
+         RETURNING conversation_id`,
         [report.message_id],
       );
+      updatedConversationId = messageRows[0]?.conversation_id;
     } else if (action === "suspend_user") {
       if (!report.reported_user_id || report.reported_user_id === req.user.id) {
         await client.query("ROLLBACK");
@@ -146,6 +205,9 @@ export const updateChatReport = async (req, res) => {
       [status, req.params.reportId],
     );
     await client.query("COMMIT");
+    if (updatedConversationId) {
+      await publishChatConversationUpdates(getPool(), [updatedConversationId]);
+    }
     return res.status(200).json({ report: { id: req.params.reportId, status, action } });
   } catch (error) {
     if (client) await client.query("ROLLBACK");
@@ -189,6 +251,7 @@ export const updateChatPin = async (req, res) => {
       );
     }
     await pool.query("SELECT pg_notify('chat_messages', $1)", [rows[0].conversation_id]);
+    await publishChatConversationUpdates(pool, [rows[0].conversation_id]);
     return res.status(200).json({ pinned });
   } catch (error) {
     console.error("Update chat pin failed:", error.message);

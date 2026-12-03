@@ -148,30 +148,49 @@ export const connectDB = async () => {
 
         CREATE TABLE IF NOT EXISTS chat_conversations (
           id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
-          kind TEXT NOT NULL CHECK (kind IN ('community', 'direct', 'group')),
+          kind TEXT NOT NULL CHECK (kind IN ('community', 'direct', 'group', 'support')),
           name TEXT,
           topic TEXT,
           icon TEXT,
           created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
           participant_one_id TEXT REFERENCES users(id) ON DELETE CASCADE,
           participant_two_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          support_user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+          support_status TEXT NOT NULL DEFAULT 'open'
+            CHECK (support_status IN ('open', 'resolved')),
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           CHECK (
             (kind IN ('community', 'group')
-              AND participant_one_id IS NULL AND participant_two_id IS NULL)
+              AND participant_one_id IS NULL AND participant_two_id IS NULL
+              AND support_user_id IS NULL)
             OR (kind = 'direct' AND participant_one_id IS NOT NULL
-                AND participant_two_id IS NOT NULL AND participant_one_id <> participant_two_id)
+                AND participant_two_id IS NOT NULL AND participant_one_id <> participant_two_id
+                AND support_user_id IS NULL)
+            OR (kind = 'support' AND participant_one_id IS NULL
+                AND participant_two_id IS NULL AND support_user_id IS NOT NULL)
           )
         );
         ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS topic TEXT;
         ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS icon TEXT;
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS support_user_id TEXT
+          REFERENCES users(id) ON DELETE CASCADE;
+        ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS support_status TEXT NOT NULL DEFAULT 'open';
         DO $$
         BEGIN
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid = 'chat_conversations'::regclass
+              AND conname = 'chat_conversations_support_status_check'
+          ) THEN
+            ALTER TABLE chat_conversations
+              ADD CONSTRAINT chat_conversations_support_status_check
+              CHECK (support_status IN ('open', 'resolved'));
+          END IF;
           IF EXISTS (
             SELECT 1 FROM pg_constraint
             WHERE conrelid = 'chat_conversations'::regclass
               AND conname = 'chat_conversations_kind_check'
-              AND position('group' IN pg_get_constraintdef(oid)) = 0
+              AND position('support' IN pg_get_constraintdef(oid)) = 0
           ) THEN
             ALTER TABLE chat_conversations DROP CONSTRAINT chat_conversations_kind_check;
           END IF;
@@ -182,13 +201,13 @@ export const connectDB = async () => {
           ) THEN
             ALTER TABLE chat_conversations
               ADD CONSTRAINT chat_conversations_kind_check
-              CHECK (kind IN ('community', 'direct', 'group'));
+              CHECK (kind IN ('community', 'direct', 'group', 'support'));
           END IF;
           IF EXISTS (
             SELECT 1 FROM pg_constraint
             WHERE conrelid = 'chat_conversations'::regclass
               AND conname = 'chat_conversations_check'
-              AND position('group' IN pg_get_constraintdef(oid)) = 0
+              AND position('support' IN pg_get_constraintdef(oid)) = 0
           ) THEN
             ALTER TABLE chat_conversations DROP CONSTRAINT chat_conversations_check;
           END IF;
@@ -201,14 +220,20 @@ export const connectDB = async () => {
               ADD CONSTRAINT chat_conversations_check
               CHECK (
                 (kind IN ('community', 'group')
-                  AND participant_one_id IS NULL AND participant_two_id IS NULL)
+                  AND participant_one_id IS NULL AND participant_two_id IS NULL
+                  AND support_user_id IS NULL)
                 OR (kind = 'direct' AND participant_one_id IS NOT NULL
                     AND participant_two_id IS NOT NULL
-                    AND participant_one_id <> participant_two_id)
+                    AND participant_one_id <> participant_two_id
+                    AND support_user_id IS NULL)
+                OR (kind = 'support' AND participant_one_id IS NULL
+                    AND participant_two_id IS NULL AND support_user_id IS NOT NULL)
               );
           END IF;
         END
         $$;
+        CREATE UNIQUE INDEX IF NOT EXISTS chat_support_user_unique_idx
+          ON chat_conversations (support_user_id) WHERE kind = 'support';
         CREATE TABLE IF NOT EXISTS chat_conversation_members (
           conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

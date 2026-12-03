@@ -1,6 +1,12 @@
 import { getPool } from "../config/db.js";
 import { subscribeToChatNotifications } from "../services/chatEvents.js";
 import {
+  ChatRealtimeConfigurationError,
+  createChatRealtimeTokenRequest,
+  publishChatConversationUpdates,
+  publishChatMessageUpdates,
+} from "../services/chatRealtime.js";
+import {
   ChatAttachmentValidationError,
   ChatMediaConfigurationError,
   getChatAttachmentUrl,
@@ -116,16 +122,19 @@ const markPendingMessagesDelivered = async (pool, userId, conversationId = null)
     [userId, conversationId],
   );
   await refreshMessageReceiptState(pool, rows.map((row) => row.message_id));
+  await publishChatMessageUpdates(pool, rows.map((row) => row.message_id));
   return rows.length;
 };
 
-const findConversationForUser = async (pool, conversationId, userId) => {
+const findConversationForUser = async (pool, conversationId, userId, isAdmin = false) => {
   const { rows } = await pool.query(
-    `SELECT conversation.id, conversation.kind,
+    `SELECT conversation.id, conversation.kind, conversation.support_status,
             CASE
               WHEN conversation.kind = 'direct' THEN
                 CASE WHEN conversation.participant_one_id = $2
                   THEN conversation.participant_two_id ELSE conversation.participant_one_id END
+              WHEN conversation.kind = 'support' AND $3::boolean
+                THEN conversation.support_user_id
               ELSE NULL
             END AS other_user_id
      FROM chat_conversations AS conversation
@@ -142,6 +151,10 @@ const findConversationForUser = async (pool, conversationId, userId) => {
                 AND member.user_id = $2
             )
           )
+          OR (
+            conversation.kind = 'support'
+            AND (conversation.support_user_id = $2 OR $3::boolean)
+          )
         )
        AND (
          conversation.kind = 'community'
@@ -156,7 +169,7 @@ const findConversationForUser = async (pool, conversationId, userId) => {
                     THEN conversation.participant_two_id ELSE conversation.participant_one_id END)
          )
        )`,
-    [conversationId, userId],
+    [conversationId, userId, isAdmin],
   );
   return rows[0] ?? null;
 };
@@ -165,6 +178,7 @@ export const listChatConversations = async (req, res) => {
   try {
     const { rows } = await getPool().query(
       `SELECT conversation.id, conversation.kind, conversation.name, conversation.topic,
+             conversation.support_status, support_user.name AS support_user_name,
              conversation.icon,
               other.id AS other_user_id, other.name AS other_user_name,
              (other_profile.avatar_key IS NOT NULL
@@ -197,6 +211,9 @@ export const listChatConversations = async (req, res) => {
           WHEN conversation.participant_one_id = $1 THEN conversation.participant_two_id
           ELSE conversation.participant_one_id
         END
+       LEFT JOIN users AS support_user
+         ON conversation.kind = 'support'
+        AND support_user.id = conversation.support_user_id
        LEFT JOIN chat_profiles AS other_profile ON other_profile.user_id = other.id
        LEFT JOIN chat_user_preferences AS other_preferences ON other_preferences.user_id = other.id
        LEFT JOIN chat_conversation_reads AS reads
@@ -228,16 +245,27 @@ export const listChatConversations = async (req, res) => {
                  OR (user_id = other.id AND blocked_user_id = $1)
             )
           )
+          OR (
+            conversation.kind = 'support'
+            AND (conversation.support_user_id = $1 OR $2::boolean)
+          )
        ORDER BY COALESCE(latest.created_at, conversation.created_at) DESC`,
-      [req.user.id],
+      [req.user.id, req.user.isAdmin],
     );
     return res.status(200).json({
       conversations: rows.map((conversation) => ({
         id: conversation.id,
         kind: conversation.kind,
-        name: conversation.kind === "direct" ? conversation.other_user_name : conversation.name,
+        name: conversation.kind === "direct"
+          ? conversation.other_user_name
+          : conversation.kind === "support"
+            ? req.user.isAdmin
+              ? `Support · ${conversation.support_user_name ?? "Member"}`
+              : "Donor Mate Support"
+            : conversation.name,
         icon: conversation.icon,
         topic: conversation.topic,
+        supportStatus: conversation.kind === "support" ? conversation.support_status : null,
         muted: conversation.muted,
         otherUserId: conversation.other_user_id,
         otherHasAvatar: conversation.other_has_avatar,
@@ -249,6 +277,32 @@ export const listChatConversations = async (req, res) => {
   } catch (error) {
     console.error("List chat conversations failed:", error.message);
     return res.status(500).json({ message: "Unable to load conversations right now." });
+  }
+};
+
+export const createOrReopenSupportConversation = async (req, res) => {
+  try {
+    const pool = getPool();
+    const { rows } = await pool.query(
+      `INSERT INTO chat_conversations (
+         kind, name, topic, created_by, support_user_id, support_status
+       )
+       VALUES ('support', 'Donor Mate Support', 'Private support conversation', $1, $1, 'open')
+       ON CONFLICT (support_user_id) WHERE kind = 'support'
+       DO UPDATE SET support_status = 'open'
+       RETURNING id, support_status`,
+      [req.user.id],
+    );
+    if (!rows[0]) throw new Error("Support conversation was not returned after saving.");
+    await pool.query("SELECT pg_notify('chat_messages', $1)", [rows[0].id]);
+    await publishChatConversationUpdates(pool, [rows[0].id]);
+    return res.status(200).json({
+      conversationId: rows[0].id,
+      supportStatus: rows[0].support_status,
+    });
+  } catch (error) {
+    console.error("Open support conversation failed:", error.message);
+    return res.status(500).json({ message: "Unable to open the support conversation right now." });
   }
 };
 
@@ -287,7 +341,7 @@ export const searchChatMessages = async (req, res) => {
   }
   try {
     const pool = getPool();
-    const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+    const conversation = await findConversationForUser(pool, conversationId, req.user.id, req.user.isAdmin);
     if (!conversation) return res.status(404).json({ message: "Conversation not found." });
     const { rows } = await pool.query(
       `SELECT message.id, message.body, message.created_at, message.sender_id,
@@ -403,7 +457,7 @@ export const updateChatPreferences = async (req, res) => {
   try {
     const pool = getPool();
     if (conversationId !== undefined) {
-      const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+      const conversation = await findConversationForUser(pool, conversationId, req.user.id, req.user.isAdmin);
       if (!conversation) return res.status(404).json({ message: "Conversation not found." });
       await pool.query(
         `INSERT INTO chat_conversation_preferences (conversation_id, user_id, muted)
@@ -441,7 +495,9 @@ export const updateChatPreferences = async (req, res) => {
            WHERE user_id = $1 AND delivery_status = 'read'`,
           [req.user.id],
         );
-        await refreshMessageReceiptState(pool, rows.map((row) => row.message_id));
+        const messageIds = rows.map((row) => row.message_id);
+        await refreshMessageReceiptState(pool, messageIds);
+        await publishChatMessageUpdates(pool, messageIds);
       }
     }
     if (showOnline !== undefined || settings !== undefined) {
@@ -477,7 +533,7 @@ export const updateChatPresence = async (req, res) => {
   try {
     const pool = getPool();
     const conversation = conversationId
-      ? await findConversationForUser(pool, conversationId, req.user.id)
+      ? await findConversationForUser(pool, conversationId, req.user.id, req.user.isAdmin)
       : null;
     if (conversationId && !conversation) {
       return res.status(404).json({ message: "Conversation not found." });
@@ -539,6 +595,83 @@ export const updateChatPresence = async (req, res) => {
   } catch (error) {
     console.error("Update chat presence failed:", error.message);
     return res.status(500).json({ message: "Unable to update chat presence right now." });
+  }
+};
+
+export const getChatRealtimeToken = async (req, res) => {
+  try {
+    const tokenRequest = await createChatRealtimeTokenRequest(req.user.id, req.user.isAdmin);
+    res.set("Cache-Control", "no-store");
+    return res.status(200).json(tokenRequest);
+  } catch (error) {
+    if (error instanceof ChatRealtimeConfigurationError) {
+      return res.status(503).json({ message: "Realtime chat is not configured yet." });
+    }
+    console.error("Create chat realtime token failed:", error.message);
+    return res.status(503).json({ message: "Unable to connect to realtime chat right now." });
+  }
+};
+
+export const createChatRealtimeConnection = async (req, res) => {
+  try {
+    const pool = getPool();
+    await pool.query("DELETE FROM chat_live_connections WHERE expires_at <= NOW()");
+    const { rows } = await pool.query(
+      `INSERT INTO chat_live_connections (user_id, conversation_id)
+       VALUES ($1, NULL)
+       RETURNING id`,
+      [req.user.id],
+    );
+    if (!rows[0]) throw new Error("Realtime chat connection was not recorded.");
+    await markPendingMessagesDelivered(pool, req.user.id);
+    return res.status(201).json({ connectionId: rows[0].id });
+  } catch (error) {
+    console.error("Create chat realtime connection failed:", error.message);
+    return res.status(500).json({ message: "Unable to register your realtime chat connection." });
+  }
+};
+
+export const refreshChatRealtimeConnection = async (req, res) => {
+  const connectionId = typeof req.params.connectionId === "string"
+    ? req.params.connectionId.trim()
+    : "";
+  if (!connectionId || connectionId.length > 200) {
+    return res.status(400).json({ message: "Choose a valid realtime chat connection." });
+  }
+  try {
+    const { rows } = await getPool().query(
+      `UPDATE chat_live_connections
+       SET expires_at = NOW() + INTERVAL '60 seconds'
+       WHERE id = $1 AND user_id = $2
+       RETURNING id`,
+      [connectionId, req.user.id],
+    );
+    if (!rows[0]) {
+      return res.status(404).json({ message: "Realtime chat connection not found." });
+    }
+    return res.status(200).json({ refreshed: true });
+  } catch (error) {
+    console.error("Refresh chat realtime connection failed:", error.message);
+    return res.status(500).json({ message: "Unable to refresh your realtime chat connection." });
+  }
+};
+
+export const deleteChatRealtimeConnection = async (req, res) => {
+  const connectionId = typeof req.params.connectionId === "string"
+    ? req.params.connectionId.trim()
+    : "";
+  if (!connectionId || connectionId.length > 200) {
+    return res.status(400).json({ message: "Choose a valid realtime chat connection." });
+  }
+  try {
+    await getPool().query(
+      "DELETE FROM chat_live_connections WHERE id = $1 AND user_id = $2",
+      [connectionId, req.user.id],
+    );
+    return res.status(200).json({ closed: true });
+  } catch (error) {
+    console.error("Delete chat realtime connection failed:", error.message);
+    return res.status(500).json({ message: "Unable to close your realtime chat connection." });
   }
 };
 
@@ -618,6 +751,7 @@ export const createDirectConversation = async (req, res) => {
         [firstId, secondId],
       ));
     }
+    await publishChatConversationUpdates(pool, [rows[0].id]);
     return res.status(200).json({ conversationId: rows[0].id });
   } catch (error) {
     console.error("Create direct conversation failed:", error.message);
@@ -682,6 +816,7 @@ export const createChatGroup = async (req, res) => {
       [conversationId, req.user.id, [req.user.id, ...memberIds]],
     );
     await client.query("COMMIT");
+    await publishChatConversationUpdates(pool, [conversationId]);
     return res.status(201).json({ conversationId });
   } catch (error) {
     if (client) await client.query("ROLLBACK");
@@ -702,13 +837,15 @@ export const createChatCommunity = async (req, res) => {
     return res.status(400).json({ message: "Enter a community name and a description under 500 characters." });
   }
   try {
-    const { rows } = await getPool().query(
+    const pool = getPool();
+    const { rows } = await pool.query(
       `INSERT INTO chat_conversations (kind, name, topic, icon, created_by)
        VALUES ('community', $1, $2, NULLIF($3, ''), $4)
        RETURNING id`,
       [name, topic || null, icon, req.user.id],
     );
     if (!rows[0]) throw new Error("Community insert did not return an id.");
+    await publishChatConversationUpdates(pool, [rows[0].id]);
     return res.status(201).json({ conversationId: rows[0].id });
   } catch (error) {
     console.error("Create community failed:", error.message);
@@ -728,7 +865,7 @@ export const getChatMessages = async (req, res) => {
   }
   try {
     const pool = getPool();
-    const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id);
+    const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id, req.user.isAdmin);
     if (!conversation) {
       return res.status(404).json({ message: "Conversation not found." });
     }
@@ -891,6 +1028,7 @@ export const markChatMessagesRead = async (req, res) => {
     );
     const updatedIds = rows.map((row) => row.message_id);
     await refreshMessageReceiptState(pool, updatedIds);
+    await publishChatMessageUpdates(pool, updatedIds);
     if (updatedIds.length) {
       await pool.query(
         `INSERT INTO chat_conversation_reads (conversation_id, user_id, last_read_at)
@@ -922,7 +1060,7 @@ export const getChatMedia = async (req, res) => {
       [req.params.messageId],
     );
     const message = rows[0];
-    if (!message || !await findConversationForUser(pool, message.conversation_id, req.user.id)) {
+    if (!message || !await findConversationForUser(pool, message.conversation_id, req.user.id, req.user.isAdmin)) {
       return res.status(404).json({ message: "That attachment is not available." });
     }
     const url = await getChatAttachmentUrl(message.attachment_key, message.attachment_mime);
@@ -1231,9 +1369,13 @@ export const deleteChatMessage = async (req, res) => {
                WHERE member.conversation_id = conversation.id AND member.user_id = $2
              )
            )
+           OR (
+             conversation.kind = 'support'
+             AND (conversation.support_user_id = $2 OR $3::boolean)
+           )
          )
        RETURNING message.id, message.conversation_id, message.attachment_key`,
-      [req.params.messageId, req.user.id],
+      [req.params.messageId, req.user.id, req.user.isAdmin],
     );
     message = rows[0];
     if (!message) return res.status(404).json({ message: "That message is not available to delete." });
@@ -1244,6 +1386,7 @@ export const deleteChatMessage = async (req, res) => {
        WHERE id = $1 AND sender_id = $2 AND status = 'hidden'`,
       [message.id, req.user.id],
     );
+    await publishChatConversationUpdates(pool, [message.conversation_id]);
     return res.status(200).json({ message: "Message deleted for everyone." });
   } catch (error) {
     if (error instanceof ChatMediaConfigurationError) {
@@ -1273,9 +1416,12 @@ export const sendChatMessage = async (req, res) => {
   let committed = false;
   try {
     const pool = getPool();
-    const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id);
+    const conversation = await findConversationForUser(pool, req.params.conversationId, req.user.id, req.user.isAdmin);
     if (!conversation) {
       return res.status(404).json({ message: "Conversation not found." });
+    }
+    if (conversation.kind === "support" && conversation.support_status === "resolved") {
+      return res.status(409).json({ message: "Reopen this support conversation before sending a message." });
     }
     if (parentMessageId) {
       const { rows: parentRows } = await pool.query(
@@ -1338,6 +1484,10 @@ export const sendChatMessage = async (req, res) => {
          WHERE conversation.id = $1 AND conversation.kind = 'group'
            AND member.user_id <> $2
          UNION
+         SELECT support_user_id
+         FROM chat_conversations
+         WHERE id = $1 AND kind = 'support' AND support_user_id <> $2
+         UNION
          SELECT recipient.id
          FROM users AS recipient
          WHERE $3 = 'community'
@@ -1374,6 +1524,10 @@ export const sendChatMessage = async (req, res) => {
     await refreshMessageReceiptState(client, [sent.id]);
     await client.query("COMMIT");
     committed = true;
+    if (conversation.kind === "support") {
+      await pool.query("SELECT pg_notify('chat_messages', $1)", [conversation.id]);
+    }
+    await publishChatConversationUpdates(pool, [conversation.id]);
     const { rows } = await pool.query(
       `SELECT message.id, message.body, message.created_at, message.sender_id,
               message.parent_message_id, message.attachment_type, message.attachment_mime,
@@ -1458,17 +1612,21 @@ export const toggleChatReaction = async (req, res) => {
                WHERE member.conversation_id = conversation.id AND member.user_id = $2
              )
            )
+           OR (
+             conversation.kind = 'support'
+             AND (conversation.support_user_id = $2 OR $3::boolean)
+           )
          )
          AND (message.sender_id = $2 OR NOT EXISTS (
            SELECT 1 FROM chat_blocks
            WHERE user_id = $2 AND blocked_user_id = message.sender_id
          ))`,
-      [req.params.messageId, req.user.id],
+      [req.params.messageId, req.user.id, req.user.isAdmin],
     );
     const message = messageRows[0];
     if (!message) return res.status(404).json({ message: "That message is not available." });
 
-    const conversation = await findConversationForUser(pool, message.conversation_id, req.user.id);
+    const conversation = await findConversationForUser(pool, message.conversation_id, req.user.id, req.user.isAdmin);
     if (!conversation) return res.status(404).json({ message: "That message is not available." });
 
     const { rows: removed } = await pool.query(
@@ -1487,7 +1645,10 @@ export const toggleChatReaction = async (req, res) => {
         [message.id, req.user.id, emoji],
       )).rowCount > 0;
 
-    if (changed) await pool.query("SELECT pg_notify('chat_messages', $1)", [conversation.id]);
+    if (changed) {
+      await pool.query("SELECT pg_notify('chat_messages', $1)", [conversation.id]);
+      await publishChatConversationUpdates(pool, [conversation.id]);
+    }
     return res.status(200).json({ message: "Reaction updated." });
   } catch (error) {
     console.error("Update chat reaction failed:", error.message);
@@ -1501,15 +1662,18 @@ export const streamChatEvents = async (req, res) => {
     let closed = false;
     let connectionId;
     let heartbeat;
+    const writeStreamData = (data) => {
+      if (closed || res.writableEnded) return;
+      res.write(data);
+      if (typeof res.flush === "function") res.flush();
+    };
     const unsubscribe = await subscribeToChatNotifications(
       (conversationId) => {
         void (async () => {
-          const conversation = await findConversationForUser(pool, conversationId, req.user.id);
+          const conversation = await findConversationForUser(pool, conversationId, req.user.id, req.user.isAdmin);
           if (!conversation) return;
           await markPendingMessagesDelivered(pool, req.user.id, conversation.id);
-          if (!closed && !res.writableEnded) {
-            res.write(`event: message\ndata: ${JSON.stringify({ conversationId: conversation.id })}\n\n`);
-          }
+          writeStreamData(`event: message\ndata: ${JSON.stringify({ conversationId: conversation.id })}\n\n`);
         })().catch((error) => {
           console.error("Deliver pending chat messages failed:", error.message);
           if (!res.writableEnded) res.end();
@@ -1552,14 +1716,14 @@ export const streamChatEvents = async (req, res) => {
            WHERE id = $1 AND user_id = $2`,
           [connectionId, req.user.id],
         );
-        if (!res.writableEnded) res.write(": keep-alive\n\n");
+        writeStreamData(": keep-alive\n\n");
       } catch (error) {
         console.error("Refresh chat live connection failed:", error.message);
         if (!res.writableEnded) res.end();
       }
     };
     heartbeat = setInterval(() => void refreshConnection(), 20000);
-    res.write("event: ready\ndata: {}\n\n");
+    writeStreamData("event: ready\ndata: {}\n\n");
 
     res.on("close", async () => {
       closed = true;
@@ -1607,8 +1771,12 @@ export const reportChatMessage = async (req, res) => {
                WHERE member.conversation_id = conversation.id AND member.user_id = $2
              )
            )
+           OR (
+             conversation.kind = 'support'
+             AND (conversation.support_user_id = $2 OR $3::boolean)
+           )
          )`,
-      [req.params.messageId, req.user.id],
+      [req.params.messageId, req.user.id, req.user.isAdmin],
     );
     if (!messages[0]) {
       return res.status(404).json({ message: "That message is not available to report." });

@@ -62,6 +62,7 @@ const authenticate = async (req, res, next) => {
       email: user.email,
       userType: user.user_type,
       status: user.status,
+      isAdmin: isAdminEmail(user.email),
     };
     return next();
   } catch (error) {
