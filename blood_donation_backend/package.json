@@ -4,6 +4,9 @@
   "description": "",
   "main": "index.js",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node index.js",
     "start:local": "node --env-file=.env.pg.local index.js",
@@ -16,7 +19,7 @@
   "dependencies": {
     "@aws-sdk/client-s3": "^3.779.0",
     "@aws-sdk/s3-request-presigner": "^3.1161.0",
-    "ably": "^2.30.0",
+    "@ably/pubsub-server": "^3.3.0",
     "bcryptjs": "^3.0.2",
     "compression": "^1.8.0",
     "cors": "^2.8.5",

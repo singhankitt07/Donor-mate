@@ -1,4 +1,4 @@
-import * as Ably from "ably";
+import { createHttpClient } from "@ably/pubsub-server";
 
 let client;
 let configuredKey;
@@ -10,7 +10,7 @@ const getAblyClient = () => {
   const key = process.env.ABLY_API_KEY;
   if (!key) throw new ChatRealtimeConfigurationError("ABLY_API_KEY must be configured.");
   if (!client || configuredKey !== key) {
-    client = new Ably.Rest({ key });
+    client = createHttpClient({ key });
     configuredKey = key;
   }
   return client;

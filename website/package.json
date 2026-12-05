@@ -1,6 +1,9 @@
 {
   "name": "website",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "next dev -p 3001",
     "build": "next build",
@@ -10,7 +13,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "ably": "^2.30.0",
+    "@ably/pubsub-device": "^3.3.0",
     "emoji-picker-react": "^5.1.4",
     "next": "^16.4.6",
     "react": "^19.1.1",

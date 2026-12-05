@@ -4,7 +4,11 @@ import { ChangeEvent, FormEvent, Fragment, KeyboardEvent, UIEvent, useEffect, us
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
 import type { EmojiClickData } from "emoji-picker-react";
-import type { ConnectionStateChange, Realtime as AblyRealtime, TokenRequest } from "ably";
+import type {
+  ConnectionStateChange,
+  PubSubClient as AblyRealtime,
+  TokenRequest,
+} from "@ably/pubsub-device";
 import {
   ApiError,
   apiRequest,
@@ -819,9 +823,9 @@ export default function ChatPage() {
 
     async function connectAbly() {
       try {
-        const Ably = await import("ably");
+        const Ably = await import("@ably/pubsub-device");
         if (!active) return;
-        const client = new Ably.Realtime({
+        const client = Ably.createClient({
           authCallback: async (_tokenParams, callback) => {
             try {
               const tokenRequest = await apiRequest<TokenRequest>("/api/chat/realtime-token");
