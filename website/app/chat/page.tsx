@@ -2,8 +2,9 @@
 
 import { ChangeEvent, FormEvent, Fragment, KeyboardEvent, UIEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import EmojiPicker, { EmojiClickData } from "emoji-picker-react";
-import * as Ably from "ably";
+import dynamic from "next/dynamic";
+import type { EmojiClickData } from "emoji-picker-react";
+import type { ConnectionStateChange, Realtime as AblyRealtime, TokenRequest } from "ably";
 import {
   ApiError,
   apiRequest,
@@ -11,6 +12,11 @@ import {
 } from "@/lib/api";
 import type { AppearanceMode, ChatMessage, ChatTheme, Conversation, MessageReaction } from "./chat-model";
 import { formatLastSeen, formatMessageDate } from "./chat-format";
+
+const EmojiPicker = dynamic(() => import("emoji-picker-react"), {
+  ssr: false,
+  loading: () => <div className="chat-emoji-loading" role="status">Loading emoji picker…</div>,
+});
 
 type ChatStatus = {
   id: string;
@@ -461,14 +467,20 @@ export default function ChatPage() {
         setUser(profile.user);
         const preferredConversationId = new URLSearchParams(window.location.search)
           .get("conversationId");
-        await Promise.all([
-          loadConversations(preferredConversationId),
+        await loadConversations(preferredConversationId);
+        if (!active) return;
+        setLoading(false);
+
+        void Promise.allSettled([
+          loadChatPreferences(),
           loadCommunitySummary(),
           loadBlockedUsers(),
-          loadChatPreferences(),
           loadChatProfile(),
           loadChatStatuses(),
-        ]);
+        ]).then((results) => {
+          if (!active || results.every((result) => result.status === "fulfilled")) return;
+          setError("Some chat settings or community details could not be loaded. Chat is still available.");
+        });
       } catch (reason) {
         if (reason instanceof ApiError && reason.status === 401) {
           router.replace("/login?next=%2Fchat");
@@ -663,6 +675,7 @@ export default function ChatPage() {
     let fallbackPollInterval: number | undefined;
     let reconciliationInterval: number | undefined;
     let heartbeatInterval: number | undefined;
+    let realtime: AblyRealtime | null = null;
     let realtimeConnectionId: string | null = null;
     let registeringConnection = false;
     let conversationRefreshInProgress = false;
@@ -802,66 +815,81 @@ export default function ChatPage() {
     setPolling(true);
     setAblyRealtime(false);
     fallbackPollInterval = window.setInterval(refreshFallbackData, 5000);
+    startEventSourceFallback();
 
-    const realtime = new Ably.Realtime({
-      authCallback: async (_tokenParams, callback) => {
-        try {
-          const tokenRequest = await apiRequest<Ably.TokenRequest>("/api/chat/realtime-token");
-          callback(null, tokenRequest);
-        } catch (reason) {
-          callback(
-            reason instanceof Error ? reason.message : "Unable to authorize realtime chat.",
-            null,
-          );
-        }
-      },
-    });
-    const handleAblyUpdate = (message: { data?: unknown }) => {
-      handleConversationUpdate(message.data);
-    };
-    const channelNames = [`chat:user:${userId}`, "chat:community"];
-    if (isAdmin) channelNames.push("chat:admins");
-    const subscriptions = Promise.all(
-      channelNames.map((channelName) =>
-        realtime.channels.get(channelName).subscribe("chat-update", handleAblyUpdate),
-      ),
-    );
+    async function connectAbly() {
+      try {
+        const Ably = await import("ably");
+        if (!active) return;
+        const client = new Ably.Realtime({
+          authCallback: async (_tokenParams, callback) => {
+            try {
+              const tokenRequest = await apiRequest<TokenRequest>("/api/chat/realtime-token");
+              callback(null, tokenRequest);
+            } catch (reason) {
+              callback(
+                reason instanceof Error ? reason.message : "Unable to authorize realtime chat.",
+                null,
+              );
+            }
+          },
+        });
+        realtime = client;
+        const handleAblyUpdate = (message: { data?: unknown }) => {
+          handleConversationUpdate(message.data);
+        };
+        const channelNames = [`chat:user:${userId}`, "chat:community"];
+        if (isAdmin) channelNames.push("chat:admins");
+        const subscriptions = Promise.all(
+          channelNames.map((channelName) =>
+            client.channels.get(channelName).subscribe("chat-update", handleAblyUpdate),
+          ),
+        );
 
-    const handleConnectionState = ({ current }: Ably.ConnectionStateChange) => {
-      if (!active) return;
-      if (current === "connected") {
-        void subscriptions.then(async () => {
-          if (!active || realtime.connection.state !== "connected") return;
-          ablyConnected = true;
-          setLive(true);
-          setAblyRealtime(true);
-          stopFallbackPolling();
-          closeEventSource();
-          await openRealtimeConnection();
-          refreshActiveMessagesRef.current?.(true);
-          void refreshConversationList();
-        }).catch((reason: unknown) => {
-          console.error("Ably chat subscription failed:", reason);
-          ablyConnected = false;
-          setLive(false);
-          setAblyRealtime(false);
+        const handleConnectionState = ({ current }: ConnectionStateChange) => {
+          if (!active) return;
+          if (current === "connected") {
+            void subscriptions.then(async () => {
+              if (!active || client.connection.state !== "connected") return;
+              ablyConnected = true;
+              setLive(true);
+              setAblyRealtime(true);
+              stopFallbackPolling();
+              closeEventSource();
+              await openRealtimeConnection();
+              refreshActiveMessagesRef.current?.(true);
+              void refreshConversationList();
+            }).catch((reason: unknown) => {
+              console.error("Ably chat subscription failed:", reason);
+              ablyConnected = false;
+              setLive(false);
+              setAblyRealtime(false);
+              startEventSourceFallback();
+            });
+            return;
+          }
+          if (current === "disconnected" || current === "suspended" || current === "failed") {
+            ablyConnected = false;
+            setLive(false);
+            setAblyRealtime(false);
+            closeRealtimeConnection();
+            startEventSourceFallback();
+          }
+        };
+        client.connection.on(handleConnectionState);
+        void subscriptions.catch((reason: unknown) => {
+          console.error("Ably chat channel attachment failed:", reason);
           startEventSourceFallback();
         });
-        return;
+      } catch (reason) {
+        if (active) {
+          console.error("Unable to load Ably chat client:", reason);
+          startEventSourceFallback();
+        }
       }
-      if (current === "disconnected" || current === "suspended" || current === "failed") {
-        ablyConnected = false;
-        setLive(false);
-        setAblyRealtime(false);
-        closeRealtimeConnection();
-        startEventSourceFallback();
-      }
-    };
-    realtime.connection.on(handleConnectionState);
-    void subscriptions.catch((reason: unknown) => {
-      console.error("Ably chat channel attachment failed:", reason);
-      startEventSourceFallback();
-    });
+    }
+
+    void connectAbly();
 
     reconciliationInterval = window.setInterval(() => {
       if (!active || !ablyConnected || document.visibilityState !== "visible") return;
@@ -879,7 +907,7 @@ export default function ChatPage() {
     return () => {
       active = false;
       ablyConnected = false;
-      realtime.close();
+      realtime?.close();
       closeEventSource();
       closeRealtimeConnection();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
