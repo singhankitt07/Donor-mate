@@ -10,6 +10,7 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "ably": "^2.30.0",
     "emoji-picker-react": "^5.1.4",
     "next": "^16.4.6",
     "react": "^19.1.1",

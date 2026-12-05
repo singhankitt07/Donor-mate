@@ -1,6 +1,6 @@
 export type Conversation = {
   id: string;
-  kind: "community" | "direct" | "group";
+  kind: "community" | "direct" | "group" | "support";
   name: string;
   icon: string | null;
   topic: string | null;
@@ -10,6 +10,7 @@ export type Conversation = {
   lastMessage: string | null;
   lastMessageAt: string | null;
   unreadCount: number;
+  supportStatus?: "open" | "resolved" | null;
 };
 
 export type ChatMessage = {

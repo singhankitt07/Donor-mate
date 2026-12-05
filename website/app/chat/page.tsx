@@ -3,6 +3,7 @@
 import { ChangeEvent, FormEvent, Fragment, KeyboardEvent, UIEvent, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import EmojiPicker, { EmojiClickData } from "emoji-picker-react";
+import * as Ably from "ably";
 import {
   ApiError,
   apiRequest,
@@ -240,6 +241,8 @@ export default function ChatPage() {
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [live, setLive] = useState(false);
+  const [polling, setPolling] = useState(false);
+  const [ablyRealtime, setAblyRealtime] = useState(false);
   const [showConversationList, setShowConversationList] = useState(true);
   const bottomRef = useRef<HTMLDivElement>(null);
   const messageInputRef = useRef<HTMLTextAreaElement>(null);
@@ -252,6 +255,7 @@ export default function ChatPage() {
   const recordingTimerRef = useRef<number | null>(null);
   const recordingStopTimerRef = useRef<number | null>(null);
   const activeConversationIdRef = useRef("");
+  const refreshActiveMessagesRef = useRef<((forceFullRefresh?: boolean) => void) | null>(null);
   const chatMenuRef = useRef<HTMLDivElement>(null);
   const typingRef = useRef(false);
   const typingTimeoutRef = useRef<number | null>(null);
@@ -307,7 +311,7 @@ export default function ChatPage() {
     setSelectedCommunityChannel((current) => (current === nextChannel ? current : nextChannel));
   }, [activeConversation?.id, activeConversation?.kind]);
 
-  async function loadConversations() {
+  async function loadConversations(preferredConversationId?: string | null) {
     const result = await apiRequest<{ conversations: Conversation[] }>("/api/chat/conversations");
     const previousSnapshots = conversationSnapshotsRef.current;
     if (
@@ -324,7 +328,9 @@ export default function ChatPage() {
           conversation.unreadCount > 0 &&
           !conversation.muted &&
           chatSettingsRef.current.messageNotifications &&
-          (conversation.kind === "direct" || chatSettingsRef.current.groupNotifications)
+          (conversation.kind === "direct" ||
+            conversation.kind === "support" ||
+            chatSettingsRef.current.groupNotifications)
         ) {
           try {
             new Notification(conversation.name, {
@@ -355,8 +361,12 @@ export default function ChatPage() {
     conversationSnapshotReadyRef.current = true;
     setConversations(result.conversations);
     setActiveId((current) =>
-      current && result.conversations.some((conversation) => conversation.id === current)
-        ? current
+      preferredConversationId && result.conversations.some(
+        (conversation) => conversation.id === preferredConversationId,
+      )
+        ? preferredConversationId
+        : current && result.conversations.some((conversation) => conversation.id === current)
+          ? current
         : result.conversations[0]?.id ?? "",
     );
   }
@@ -449,8 +459,10 @@ export default function ChatPage() {
         const profile = await apiRequest<{ user: User }>("/api/auth/me");
         if (!active) return;
         setUser(profile.user);
+        const preferredConversationId = new URLSearchParams(window.location.search)
+          .get("conversationId");
         await Promise.all([
-          loadConversations(),
+          loadConversations(preferredConversationId),
           loadCommunitySummary(),
           loadBlockedUsers(),
           loadChatPreferences(),
@@ -525,7 +537,6 @@ export default function ChatPage() {
     activeConversationIdRef.current = activeId;
     if (!activeId) {
       setMessages([]);
-      setLive(false);
       setHasOlderMessages(false);
       loadingOlderMessagesRef.current = false;
       shouldAutoScrollRef.current = true;
@@ -533,7 +544,6 @@ export default function ChatPage() {
       return;
     }
     setMessages([]);
-    setLive(false);
     setPresence({
       onlineCount: 0,
       typingMembers: [],
@@ -617,7 +627,6 @@ export default function ChatPage() {
         }
       } catch (reason) {
         if (active) {
-          setLive(false);
           setError(reason instanceof Error ? reason.message : "Messages could not be refreshed.");
         }
       } finally {
@@ -631,34 +640,253 @@ export default function ChatPage() {
       }
     }
 
-    void refreshMessages();
-    const eventSource = new EventSource("/api/chat/events", { withCredentials: true });
-    eventSource.addEventListener("ready", () => {
-      if (!active) return;
-      setLive(true);
-      void refreshMessages(true);
-      void loadConversations().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
-      });
-    });
-    eventSource.addEventListener("message", (event) => {
-      if (!active) return;
-      const { conversationId } = JSON.parse((event as MessageEvent<string>).data) as {
-        conversationId: string;
-      };
-      if (conversationId === activeId) void refreshMessages(true);
-      void loadConversations().catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
-      });
-    });
-    eventSource.onerror = () => {
-      if (active) setLive(false);
+    const refreshCurrentMessages = (forceFullRefresh = false) => {
+      void refreshMessages(forceFullRefresh);
     };
+    refreshActiveMessagesRef.current = refreshCurrentMessages;
+    void refreshMessages();
     return () => {
       active = false;
-      eventSource.close();
+      if (refreshActiveMessagesRef.current === refreshCurrentMessages) {
+        refreshActiveMessagesRef.current = null;
+      }
     };
   }, [activeId, user?._id]);
+
+  useEffect(() => {
+    if (!user?._id) return;
+    const userId = user._id;
+    const isAdmin = user.isAdmin === true;
+    let active = true;
+    let ablyConnected = false;
+    let eventSource: EventSource | null = null;
+    let fallbackPollInterval: number | undefined;
+    let reconciliationInterval: number | undefined;
+    let heartbeatInterval: number | undefined;
+    let realtimeConnectionId: string | null = null;
+    let registeringConnection = false;
+    let conversationRefreshInProgress = false;
+
+    async function refreshConversationList() {
+      if (!active || conversationRefreshInProgress) return;
+      conversationRefreshInProgress = true;
+      try {
+        await loadConversations();
+      } catch (reason) {
+        if (active) {
+          setError(reason instanceof Error ? reason.message : "Conversation list could not be refreshed.");
+        }
+      } finally {
+        conversationRefreshInProgress = false;
+      }
+    }
+
+    function handleConversationUpdate(value: unknown) {
+      if (!value || typeof value !== "object" || !("conversationId" in value)) return;
+      const { conversationId } = value;
+      if (typeof conversationId !== "string") return;
+      if (conversationId === activeConversationIdRef.current) {
+        refreshActiveMessagesRef.current?.(true);
+      }
+      void refreshConversationList();
+    }
+
+    function refreshFallbackData() {
+      if (!active || document.visibilityState !== "visible") return;
+      refreshActiveMessagesRef.current?.();
+      void refreshConversationList();
+    }
+
+    function startFallbackPolling() {
+      if (fallbackPollInterval !== undefined) return;
+      setPolling(true);
+      refreshFallbackData();
+      fallbackPollInterval = window.setInterval(refreshFallbackData, 5000);
+    }
+
+    function stopFallbackPolling() {
+      if (fallbackPollInterval !== undefined) {
+        window.clearInterval(fallbackPollInterval);
+        fallbackPollInterval = undefined;
+      }
+      setPolling(false);
+    }
+
+    function closeEventSource() {
+      eventSource?.close();
+      eventSource = null;
+    }
+
+    function closeRealtimeConnection() {
+      if (heartbeatInterval !== undefined) {
+        window.clearInterval(heartbeatInterval);
+        heartbeatInterval = undefined;
+      }
+      const connectionId = realtimeConnectionId;
+      realtimeConnectionId = null;
+      if (connectionId) {
+        void apiRequest(
+          `/api/chat/realtime/connections/${encodeURIComponent(connectionId)}`,
+          { method: "DELETE" },
+        ).catch((reason: unknown) => {
+          console.error("Close Ably chat connection failed:", reason);
+        });
+      }
+    }
+
+    async function openRealtimeConnection() {
+      if (!active || !ablyConnected || realtimeConnectionId || registeringConnection) return;
+      registeringConnection = true;
+      try {
+        const result = await apiRequest<{ connectionId: string }>(
+          "/api/chat/realtime/connections",
+          { method: "POST" },
+        );
+        if (!active || !ablyConnected) {
+          await apiRequest(
+            `/api/chat/realtime/connections/${encodeURIComponent(result.connectionId)}`,
+            { method: "DELETE" },
+          );
+          return;
+        }
+        realtimeConnectionId = result.connectionId;
+        heartbeatInterval = window.setInterval(() => {
+          if (!realtimeConnectionId || !ablyConnected) return;
+          void apiRequest(
+            `/api/chat/realtime/connections/${encodeURIComponent(realtimeConnectionId)}`,
+            { method: "PATCH" },
+          ).catch((reason: unknown) => {
+            console.error("Refresh Ably chat connection failed:", reason);
+          });
+        }, 20_000);
+      } catch (reason) {
+        if (active) {
+          setError(reason instanceof Error
+            ? reason.message
+            : "Chat delivery status could not be updated.");
+        }
+      } finally {
+        registeringConnection = false;
+      }
+    }
+
+    function startEventSourceFallback() {
+      if (!active || eventSource) return;
+      startFallbackPolling();
+      const fallback = new EventSource("/api/chat/events", { withCredentials: true });
+      eventSource = fallback;
+      fallback.addEventListener("ready", () => {
+        if (!active || eventSource !== fallback) return;
+        setLive(true);
+        setAblyRealtime(false);
+        stopFallbackPolling();
+        refreshActiveMessagesRef.current?.(true);
+        void refreshConversationList();
+      });
+      fallback.addEventListener("message", (event) => {
+        if (!active || eventSource !== fallback) return;
+        try {
+          handleConversationUpdate(JSON.parse((event as MessageEvent<string>).data) as unknown);
+        } catch (reason) {
+          console.error("Invalid chat fallback event:", reason);
+        }
+      });
+      fallback.onerror = () => {
+        if (!active || eventSource !== fallback) return;
+        setLive(false);
+        startFallbackPolling();
+      };
+    }
+
+    setLive(false);
+    setPolling(true);
+    setAblyRealtime(false);
+    fallbackPollInterval = window.setInterval(refreshFallbackData, 5000);
+
+    const realtime = new Ably.Realtime({
+      authCallback: async (_tokenParams, callback) => {
+        try {
+          const tokenRequest = await apiRequest<Ably.TokenRequest>("/api/chat/realtime-token");
+          callback(null, tokenRequest);
+        } catch (reason) {
+          callback(
+            reason instanceof Error ? reason.message : "Unable to authorize realtime chat.",
+            null,
+          );
+        }
+      },
+    });
+    const handleAblyUpdate = (message: { data?: unknown }) => {
+      handleConversationUpdate(message.data);
+    };
+    const channelNames = [`chat:user:${userId}`, "chat:community"];
+    if (isAdmin) channelNames.push("chat:admins");
+    const subscriptions = Promise.all(
+      channelNames.map((channelName) =>
+        realtime.channels.get(channelName).subscribe("chat-update", handleAblyUpdate),
+      ),
+    );
+
+    const handleConnectionState = ({ current }: Ably.ConnectionStateChange) => {
+      if (!active) return;
+      if (current === "connected") {
+        void subscriptions.then(async () => {
+          if (!active || realtime.connection.state !== "connected") return;
+          ablyConnected = true;
+          setLive(true);
+          setAblyRealtime(true);
+          stopFallbackPolling();
+          closeEventSource();
+          await openRealtimeConnection();
+          refreshActiveMessagesRef.current?.(true);
+          void refreshConversationList();
+        }).catch((reason: unknown) => {
+          console.error("Ably chat subscription failed:", reason);
+          ablyConnected = false;
+          setLive(false);
+          setAblyRealtime(false);
+          startEventSourceFallback();
+        });
+        return;
+      }
+      if (current === "disconnected" || current === "suspended" || current === "failed") {
+        ablyConnected = false;
+        setLive(false);
+        setAblyRealtime(false);
+        closeRealtimeConnection();
+        startEventSourceFallback();
+      }
+    };
+    realtime.connection.on(handleConnectionState);
+    void subscriptions.catch((reason: unknown) => {
+      console.error("Ably chat channel attachment failed:", reason);
+      startEventSourceFallback();
+    });
+
+    reconciliationInterval = window.setInterval(() => {
+      if (!active || !ablyConnected || document.visibilityState !== "visible") return;
+      refreshActiveMessagesRef.current?.(true);
+      void refreshConversationList();
+    }, 30_000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      refreshActiveMessagesRef.current?.(true);
+      void refreshConversationList();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      active = false;
+      ablyConnected = false;
+      realtime.close();
+      closeEventSource();
+      closeRealtimeConnection();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      if (fallbackPollInterval !== undefined) window.clearInterval(fallbackPollInterval);
+      if (reconciliationInterval !== undefined) window.clearInterval(reconciliationInterval);
+    };
+  }, [user?._id, user?.isAdmin]);
 
   async function loadOlderMessages() {
     const firstLoadedMessage = messages.find((message) => !message.delivery);
@@ -790,7 +1018,7 @@ export default function ChatPage() {
   }, [activeId, chatPreferencesLoaded, messages, readReceiptsEnabled, user]);
 
   useEffect(() => {
-    if (!activeId) return;
+    if (!activeId || activeConversation?.kind === "support") return;
     let active = true;
     async function refreshPresence() {
       try {
@@ -809,7 +1037,7 @@ export default function ChatPage() {
       active = false;
       window.clearInterval(interval);
     };
-  }, [activeId]);
+  }, [activeId, activeConversation?.kind]);
 
   useEffect(() => {
     if (!messages.length) return;
@@ -1317,6 +1545,39 @@ export default function ChatPage() {
     }
   }
 
+  async function openSupportConversation() {
+    setError("");
+    try {
+      const result = await apiRequest<{
+        conversationId: string;
+        supportStatus: "open" | "resolved";
+      }>("/api/chat/support", { method: "POST" });
+      await loadConversations(result.conversationId);
+      setActiveId(result.conversationId);
+      setShowConversationList(false);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Support chat could not be opened.");
+    }
+  }
+
+  async function changeSupportStatus(status: "open" | "resolved") {
+    if (!activeConversation || activeConversation.kind !== "support") return;
+    setError("");
+    try {
+      if (user?.isAdmin) {
+        await apiRequest(
+          `/api/admin/support/${encodeURIComponent(activeConversation.id)}`,
+          { method: "PATCH", body: JSON.stringify({ status }) },
+        );
+      } else if (status === "open") {
+        await apiRequest("/api/chat/support", { method: "POST" });
+      }
+      await loadConversations(activeConversation.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Support status could not be updated.");
+    }
+  }
+
   async function submitMessageToApi(
     conversationId: string,
     body: string,
@@ -1607,8 +1868,14 @@ export default function ChatPage() {
         <aside className="chat-sidebar" aria-label="Conversations and member search">
           <div className="chat-sidebar-heading">
             <h2>Conversations</h2>
-            <span className={live ? "chat-live-status" : ""}>
-              <i aria-hidden="true" />{live ? "Live" : "Reconnecting…"}
+            <span
+              className={live ? "chat-live-status" : polling ? "chat-polling-status" : ""}
+              aria-live="polite"
+            >
+              <i aria-hidden="true" />
+              {live
+                ? ablyRealtime ? "Live · Ably" : "Live · SSE fallback"
+                : polling ? "Checking for updates" : "Connecting…"}
             </span>
             <div className="chat-menu-wrap" ref={chatMenuRef}>
               <button
@@ -1673,19 +1940,34 @@ export default function ChatPage() {
                 <ChatAvatar
                   label={conversation.name}
                   icon={conversation.icon}
-                  isCommunity={conversation.kind !== "direct"}
+                  isCommunity={conversation.kind === "community" || conversation.kind === "group"}
                   avatarUrl={conversation.otherHasAvatar
                     ? `/api/chat/users/${encodeURIComponent(conversation.otherUserId ?? "")}/avatar`
                     : null}
                 />
                 <span className="chat-conversation-copy">
                   <b>{conversation.name}</b>
-                  <small>{conversation.muted ? "Muted · " : ""}{conversation.lastMessage ?? conversation.topic ?? "Start a conversation"}</small>
+                  <small>
+                    {conversation.kind === "support"
+                      ? `${conversation.supportStatus === "resolved" ? "Resolved · " : "Open · "}`
+                      : conversation.muted ? "Muted · " : ""}
+                    {conversation.lastMessage ?? conversation.topic ?? "Start a conversation"}
+                  </small>
                 </span>
                 {conversation.unreadCount > 0 && <span className="chat-unread">{conversation.unreadCount}</span>}
               </button>
             ))}
           </div>
+          <button
+            className="button button-outline button-small chat-support-button"
+            type="button"
+            onClick={() => {
+              if (user.isAdmin) router.push("/admin#support-inbox");
+              else void openSupportConversation();
+            }}
+          >
+            {user.isAdmin ? "Open support inbox" : "Contact Donor Mate support"}
+          </button>
           <details className="chat-status-section">
             <summary>Community status <small>24 hours</small></summary>
             <form className="chat-status-form" onSubmit={publishStatus}>
@@ -1830,7 +2112,7 @@ export default function ChatPage() {
                 <ChatAvatar
                   label={activeConversation.name}
                   icon={activeConversation.icon}
-                  isCommunity={activeConversation.kind !== "direct"}
+                  isCommunity={activeConversation.kind === "community" || activeConversation.kind === "group"}
                   avatarUrl={activeConversation.otherHasAvatar
                     ? `/api/chat/users/${encodeURIComponent(activeConversation.otherUserId ?? "")}/avatar`
                     : null}
@@ -1840,7 +2122,7 @@ export default function ChatPage() {
                   <small className="chat-presence-line">
                     <i
                       className={
-                        (activeConversation.kind !== "direct"
+                        (activeConversation.kind === "community" || activeConversation.kind === "group"
                           ? presence.onlineCount > 0
                           : presence.otherOnline)
                           ? "chat-presence-online"
@@ -1848,14 +2130,20 @@ export default function ChatPage() {
                       }
                       aria-hidden="true"
                     />
-                    {activeConversation.kind !== "direct"
+                    {activeConversation.kind === "support"
+                      ? activeConversation.supportStatus === "resolved"
+                        ? "Resolved support conversation"
+                        : "Donor Mate support"
+                      : activeConversation.kind === "community" || activeConversation.kind === "group"
                       ? `${activeConversation.topic ?? (activeConversation.kind === "group" ? "Group chat" : "Community")} · ${presence.onlineCount} online`
                       : presence.otherOnline ? "Online" : formatLastSeen(presence.otherLastSeenAt)}
-                    {" · "}{live ? "Live" : "Reconnecting…"}
+                    {" · "}{live
+                      ? ablyRealtime ? "Live · Ably" : "Live · SSE fallback"
+                      : polling ? "Polling for updates" : "Connecting…"}
                   </small>
                 </span>
                 <div className="chat-header-actions">
-                  {activeConversation.kind !== "direct" && (
+                  {(activeConversation.kind === "community" || activeConversation.kind === "group") && (
                     <button
                       className="button button-outline button-small"
                       type="button"
@@ -1882,8 +2170,29 @@ export default function ChatPage() {
                       </button>
                     </>
                   )}
+                  {activeConversation.kind === "support" &&
+                    (user.isAdmin || activeConversation.supportStatus === "resolved") && (
+                    <button
+                      className="button button-outline button-small"
+                      type="button"
+                      onClick={() => void changeSupportStatus(
+                        activeConversation.supportStatus === "resolved" ? "open" : "resolved",
+                      )}
+                    >
+                      {activeConversation.supportStatus === "resolved"
+                        ? "Reopen"
+                        : user.isAdmin ? "Resolve" : "Reopen support"}
+                    </button>
+                  )}
                 </div>
               </header>
+              {activeConversation.kind === "support" && (
+                <p className="chat-support-notice" role="status">
+                  {activeConversation.supportStatus === "resolved"
+                    ? "This conversation is resolved. Reopen it from the header to continue."
+                    : "Private support chat for website and account help. Don’t use it for medical advice or emergencies."}
+                </p>
+              )}
               {isDefaultCommunityRoom && (
                 <div className="chat-community-bar" role="tablist" aria-label="Community channels">
                   {communityChannels.map((channel) => (
@@ -2181,6 +2490,14 @@ export default function ChatPage() {
                   </div>
                 </form>
               )}
+              {activeConversation.kind === "support" &&
+              activeConversation.supportStatus === "resolved" ? (
+                <div className="chat-support-resolved">
+                  <b>This support conversation is closed</b>
+                  <p>Reopen it from the header when you need more help.</p>
+                </div>
+              ) : (
+                <>
               {replyTarget && (
                 <div className="chat-reply-composer">
                   <span>Replying to <b>{replyTarget.sender_name}</b>: {replyTarget.body.slice(0, 100)}</span>
@@ -2296,6 +2613,8 @@ export default function ChatPage() {
                   {" "}Keep personal and medical details private.
                 </small>
               </form>
+                </>
+              )}
             </>
           ) : (
             <div className="chat-empty chat-empty-panel">

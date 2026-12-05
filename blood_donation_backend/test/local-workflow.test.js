@@ -248,6 +248,83 @@ if (!enabled) {
     const conversationList = await call("/api/chat/conversations", { cookie: requesterCookie });
     assert.equal(conversationList.response.status, 200, JSON.stringify(conversationList.data));
     assert.ok(conversationList.data.conversations.some((item) => item.id === "community"));
+    const supportStart = await call("/api/chat/support", {
+      method: "POST",
+      cookie: requesterCookie,
+    });
+    assert.equal(supportStart.response.status, 200, JSON.stringify(supportStart.data));
+    const supportRepeat = await call("/api/chat/support", {
+      method: "POST",
+      cookie: requesterCookie,
+    });
+    assert.equal(supportRepeat.data.conversationId, supportStart.data.conversationId);
+    const donorSupport = await call("/api/chat/support", {
+      method: "POST",
+      cookie: donorCookie,
+    });
+    assert.equal(donorSupport.response.status, 200, JSON.stringify(donorSupport.data));
+    assert.notEqual(donorSupport.data.conversationId, supportStart.data.conversationId);
+    const nonAdminResolve = await call(
+      `/api/admin/support/${supportStart.data.conversationId}`,
+      { method: "PATCH", cookie: donorCookie, body: { status: "resolved" } },
+    );
+    assert.equal(nonAdminResolve.response.status, 403);
+    const privateSupport = await call(
+      `/api/chat/conversations/${supportStart.data.conversationId}/messages`,
+      { cookie: donorCookie },
+    );
+    assert.equal(privateSupport.response.status, 404);
+    const adminSupportConversations = await call("/api/chat/conversations", {
+      cookie: adminCookie,
+    });
+    assert.ok(adminSupportConversations.data.conversations.some(
+      (item) => item.id === supportStart.data.conversationId,
+    ));
+    const requesterSupportConversations = await call("/api/chat/conversations", {
+      cookie: requesterCookie,
+    });
+    assert.ok(requesterSupportConversations.data.conversations.some(
+      (item) => item.id === supportStart.data.conversationId,
+    ));
+    assert.ok(!requesterSupportConversations.data.conversations.some(
+      (item) => item.id === donorSupport.data.conversationId,
+    ));
+    const supportMessage = await call(
+      `/api/chat/conversations/${supportStart.data.conversationId}/messages`,
+      { method: "POST", cookie: requesterCookie, body: { body: "I need help with my account." } },
+    );
+    assert.equal(supportMessage.response.status, 201, JSON.stringify(supportMessage.data));
+    const adminSupportReply = await call(
+      `/api/chat/conversations/${supportStart.data.conversationId}/messages`,
+      { method: "POST", cookie: adminCookie, body: { body: "We can help with that." } },
+    );
+    assert.equal(adminSupportReply.response.status, 201, JSON.stringify(adminSupportReply.data));
+    assert.equal(adminSupportReply.data.message.recipient_count, 1);
+    const supportQueue = await call("/api/admin/overview", { cookie: adminCookie });
+    assert.ok(supportQueue.data.supportThreads.some(
+      (item) => item.id === supportStart.data.conversationId,
+    ));
+    const resolvedSupport = await call(
+      `/api/admin/support/${supportStart.data.conversationId}`,
+      { method: "PATCH", cookie: adminCookie, body: { status: "resolved" } },
+    );
+    assert.equal(resolvedSupport.response.status, 200, JSON.stringify(resolvedSupport.data));
+    const invalidSupportStatus = await call(
+      `/api/admin/support/${supportStart.data.conversationId}`,
+      { method: "PATCH", cookie: adminCookie, body: { status: "closed" } },
+    );
+    assert.equal(invalidSupportStatus.response.status, 400);
+    const rejectedResolvedMessage = await call(
+      `/api/chat/conversations/${supportStart.data.conversationId}/messages`,
+      { method: "POST", cookie: requesterCookie, body: { body: "Follow-up after resolution." } },
+    );
+    assert.equal(rejectedResolvedMessage.response.status, 409);
+    const reopenedSupport = await call("/api/chat/support", {
+      method: "POST",
+      cookie: requesterCookie,
+    });
+    assert.equal(reopenedSupport.data.conversationId, supportStart.data.conversationId);
+    assert.equal(reopenedSupport.data.supportStatus, "open");
     const defaultChatPreferences = await call("/api/chat/preferences", { cookie: requesterCookie });
     assert.equal(defaultChatPreferences.data.theme, "rose");
     assert.equal(defaultChatPreferences.data.readReceiptsEnabled, true);
@@ -464,6 +541,17 @@ if (!enabled) {
     assert.equal(directMessage.data.message.delivered_count, 1);
     assert.match(await readLiveEvent(), /event: message/);
     await liveReader.cancel();
+    const previousVercel = process.env.VERCEL;
+    process.env.VERCEL = "1";
+    try {
+      const serverlessEventsResponse = await fetch(`${baseUrl}/api/chat/events`, {
+        headers: { cookie: donorCookie },
+      });
+      assert.equal(serverlessEventsResponse.status, 204);
+    } finally {
+      if (previousVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = previousVercel;
+    }
     assert.equal(directMessage.data.message.sender_name, "Local Patient");
     const firstReaction = await call(
       `/api/chat/messages/${directMessage.data.message.id}/reactions`,
@@ -698,6 +786,41 @@ if (!enabled) {
     );
     assert.equal(deliveredAfterReconnect.rows[0].delivery_status, "delivered");
     await reconnectReader.cancel();
+
+    const ablyDeliveredMessage = await call(
+      `/api/chat/conversations/${direct.data.conversationId}/messages`,
+      {
+        method: "POST",
+        cookie: requesterCookie,
+        body: { body: "This message is delivered through the realtime connection heartbeat." },
+      },
+    );
+    assert.equal(ablyDeliveredMessage.response.status, 201);
+    const realtimeConnection = await call("/api/chat/realtime/connections", {
+      method: "POST",
+      cookie: donorCookie,
+    });
+    assert.equal(realtimeConnection.response.status, 201, JSON.stringify(realtimeConnection.data));
+    const deliveredByRealtime = await getPool().query(
+      "SELECT delivery_status FROM chat_messages WHERE id = $1",
+      [ablyDeliveredMessage.data.message.id],
+    );
+    assert.equal(deliveredByRealtime.rows[0].delivery_status, "delivered");
+    const refreshedRealtimeConnection = await call(
+      `/api/chat/realtime/connections/${realtimeConnection.data.connectionId}`,
+      { method: "PATCH", cookie: donorCookie },
+    );
+    assert.equal(refreshedRealtimeConnection.response.status, 200);
+    const otherMemberCannotRefreshRealtimeConnection = await call(
+      `/api/chat/realtime/connections/${realtimeConnection.data.connectionId}`,
+      { method: "PATCH", cookie: requesterCookie },
+    );
+    assert.equal(otherMemberCannotRefreshRealtimeConnection.response.status, 404);
+    const closedRealtimeConnection = await call(
+      `/api/chat/realtime/connections/${realtimeConnection.data.connectionId}`,
+      { method: "DELETE", cookie: donorCookie },
+    );
+    assert.equal(closedRealtimeConnection.response.status, 200);
 
     const deletableMessage = await call(
       `/api/chat/conversations/${direct.data.conversationId}/messages`,

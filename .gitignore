@@ -19,6 +19,7 @@ Thumbs.db
 **/.venv/
 **/venv/
 **/coverage/
+**/test-results/
 **/uploads/
 
 # Local tooling

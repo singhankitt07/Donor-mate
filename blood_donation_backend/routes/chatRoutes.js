@@ -1,15 +1,19 @@
 import express from "express";
 import {
   blockChatUser,
+  createChatRealtimeConnection,
   createChatCommunity,
   createChatGroup,
+  createOrReopenSupportConversation,
   createDirectConversation,
   createChatStatus,
   deleteChatMessage,
+  deleteChatRealtimeConnection,
   deleteChatStatus,
   getChatMedia,
   getChatProfile,
   getChatProfileAvatar,
+  getChatRealtimeToken,
   getChatStorageUsage,
   getChatMessages,
   getChatPreferences,
@@ -22,6 +26,7 @@ import {
   searchChatMessages,
   reportChatMessage,
   reportChatUser,
+  refreshChatRealtimeConnection,
   searchChatUsers,
   sendChatMessage,
   streamChatEvents,
@@ -43,6 +48,10 @@ const router = express.Router();
 
 router.use(requireAuth);
 router.get("/events", streamChatEvents);
+router.get("/realtime-token", getChatRealtimeToken);
+router.post("/realtime/connections", createChatRealtimeConnection);
+router.patch("/realtime/connections/:connectionId", refreshChatRealtimeConnection);
+router.delete("/realtime/connections/:connectionId", deleteChatRealtimeConnection);
 router.get("/messages/search", searchChatMessages);
 router.get("/community/summary", getCommunityChatSummary);
 router.get("/preferences", getChatPreferences);
@@ -63,6 +72,7 @@ router.post("/blocks", writeLimiter, blockChatUser);
 router.delete("/blocks/:userId", unblockChatUser);
 router.get("/conversations", listChatConversations);
 router.post("/conversations", writeLimiter, createDirectConversation);
+router.post("/support", writeLimiter, createOrReopenSupportConversation);
 router.post("/groups", writeLimiter, createChatGroup);
 router.post("/communities", writeLimiter, createChatCommunity);
 router.get("/conversations/:conversationId/messages", getChatMessages);

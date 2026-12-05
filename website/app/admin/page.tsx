@@ -50,6 +50,16 @@ type ChatReport = {
   message_sender_name: string | null;
 };
 
+type SupportThread = {
+  id: string;
+  support_status: "open" | "resolved";
+  requester_id: string;
+  requester_name: string;
+  last_message: string | null;
+  last_message_at: string | null;
+  created_at: string;
+};
+
 type Account = {
   id: string;
   name: string;
@@ -70,6 +80,7 @@ type AdminOverview = {
   openRequests: OpenRequest[];
   safetyReports: SafetyReport[];
   chatReports: ChatReport[];
+  supportThreads: SupportThread[];
   accounts: Account[];
   totals: {
     accounts: string;
@@ -84,6 +95,7 @@ type AdminOverview = {
     recent_logins: string;
     available_donors: string;
     open_requests: string;
+    open_support_threads: string;
   };
 };
 
@@ -111,6 +123,8 @@ export default function AdminPage() {
 
   useEffect(() => {
     void load();
+    const interval = window.setInterval(() => void load(), 15_000);
+    return () => window.clearInterval(interval);
   }, []);
 
   async function update(
@@ -158,6 +172,7 @@ export default function AdminPage() {
             <article className="dashboard-card"><p className="eyebrow">Successful sign-ins</p><h2>{overview.totals.successful_logins}</h2><p>{overview.totals.recent_logins} accounts active in the last 30 days</p></article>
             <article className="dashboard-card"><p className="eyebrow">Donor availability</p><h2>{overview.totals.available_donors} available donors</h2></article>
             <article className="dashboard-card"><p className="eyebrow">Requests</p><h2>{overview.totals.open_requests} open requests</h2></article>
+            <article className="dashboard-card"><p className="eyebrow">Support inbox</p><h2>{overview.totals.open_support_threads} open conversations</h2></article>
           </div>
           <div className="dashboard-card dashboard-card-spaced">
             <h2>Accounts awaiting review</h2>
@@ -222,6 +237,46 @@ export default function AdminPage() {
                 ))}
               </div>
             ) : <div className="empty-state">No safety reports are waiting for review.</div>}
+          </div>
+          <div className="dashboard-card dashboard-card-spaced">
+            <h2 id="support-inbox">Support inbox</h2>
+            <p>Private ongoing conversations started by Donor Mate members. Open one to reply or resolve it.</p>
+            {overview.supportThreads.length ? (
+              <div className="dashboard-list">
+                {overview.supportThreads.map((thread) => (
+                  <article className="dashboard-row" key={thread.id}>
+                    <span>
+                      <b>{thread.requester_name}</b>{" "}
+                      <span className="status-pill">{thread.support_status}</span><br />
+                      {thread.last_message || "No messages yet"}<br />
+                      <small>
+                        {thread.last_message_at
+                          ? new Date(thread.last_message_at).toLocaleString()
+                          : `Started ${new Date(thread.created_at).toLocaleString()}`}
+                      </small>
+                    </span>
+                    <div className="admin-actions">
+                      <Link
+                        className="button button-outline button-small"
+                        href={`/chat?conversationId=${encodeURIComponent(thread.id)}`}
+                      >
+                        Open chat
+                      </Link>
+                      <button
+                        className="button button-primary button-small"
+                        type="button"
+                        onClick={() => update(
+                          `/api/admin/support/${encodeURIComponent(thread.id)}`,
+                          thread.support_status === "open" ? "resolved" : "open",
+                        )}
+                      >
+                        {thread.support_status === "open" ? "Resolve" : "Reopen"}
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : <div className="empty-state">No support conversations yet.</div>}
           </div>
           <div className="dashboard-card dashboard-card-spaced">
             <h2>Chat reports</h2>
