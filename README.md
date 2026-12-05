@@ -1,69 +1,155 @@
 # Donor Mate
 
-Donor Mate is an India-focused blood donation website that connects people who need blood with willing donors and care organizations. It uses a responsive Next.js and TypeScript website, a Node.js/Express API, and Neon PostgreSQL.
+Donor Mate is an India-focused blood donation platform that helps people find willing donors, share blood requests, and connect with their community. It combines a responsive Next.js and TypeScript website with a Node.js/Express API and PostgreSQL.
 
-## Project structure
+**Production website:** [donor-mate-web.vercel.app](https://donor-mate-web.vercel.app)
 
-- `website/` — Next.js App Router website (TypeScript).
-- `blood_donation_backend/` — Express API deployed separately from the website.
+## Homepage
+
+![Donor Mate public homepage](docs/images/homepage.png)
+
+## Features
+
+- **Donor discovery:** Find available, approved donors by blood group and location. Matching considers blood-group compatibility and consented approximate location; searches using a state are limited to that state. Donors reconfirm availability every 30 days, and stale profiles are excluded.
+- **Blood requests:** Create requests that expire at the requested date and time (India time), receive in-app notifications, and privately review donor expressions of interest. Requesters can accept or decline responses, mark their requests fulfilled or cancelled, and report a request. A donor’s phone number is shared only after their response is accepted.
+- **Community chat:** Join shared communities, create public communities or member-selected private groups, and start direct conversations. Chat includes the latest 50 messages with cursor-based history, reactions, presence and typing indicators, configurable delivery/read receipts, a searchable emoji picker, and account-level privacy, appearance, chat, data, and notification settings. Users can export the messages currently loaded, delete their messages for everyone, or delete their account after password and typed confirmation; owned requests, chat data, and media are removed.
+- **Realtime updates:** Ably Pub/Sub is the primary chat transport. Server-sent events backed by PostgreSQL `LISTEN`/`NOTIFY`, with polling as a fallback, keep updates available when Ably cannot connect.
+- **Privacy and safety:** Users can manage availability and chat privacy settings, report requests, messages, or accounts, and block other members. Administrators can review reports, hide messages, and suspend accounts.
+- **Private media and statuses:** Members can add profile photos and share text, image, or video statuses that expire after 24 hours. JPEG, PNG, and WebP images are resized and converted to WebP; MP4/WebM videos and browser-recorded voice notes are supported. Media is stored in a private S3-compatible bucket and served through short-lived signed URLs. Attachments are limited to 3 MB; voice recordings are limited to 60 seconds.
+- **Installable website:** A responsive progressive web app (PWA) with a service worker and install support in compatible browsers.
+- **Community impact:** The public homepage shows aggregate counts of approved donors, fulfilled requests, and approved organizations without exposing personal information.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Browser["Member browser / PWA"]
+  Website["Next.js App Router<br/>website/ · Vercel"]
+  Proxy["Same-origin /api proxy<br/>API_BASE_URL"]
+  API["Express API<br/>blood_donation_backend/ · Vercel"]
+  DB[("Neon PostgreSQL")]
+  Ably["Ably Pub/Sub"]
+  Media["Private S3-compatible storage<br/>Cloudflare R2 / AWS S3"]
+  CI["GitHub Actions<br/>Node 24 checks"]
+
+  Browser --> Website
+  Website --> Proxy
+  Proxy -->|"Server-side API requests and session cookies"| API
+  API <--> DB
+  API -->|"Scoped token requests and event publishing"| Ably
+  Browser -->|"Token-authenticated subscriptions"| Ably
+  DB -->|"LISTEN / NOTIFY"| API
+  API -->|"SSE fallback; polling if needed"| Browser
+  API -->|"Membership checks and signed media URLs"| Media
+  CI -.-> Website
+  CI -.-> API
+```
+
+The website and API are deployed as separate Vercel projects. The website’s same-origin API route forwards requests to the API, keeping session cookies first-party. The API owns authentication, authorization, donor and request workflows, chat operations, and database access. Ably delivers primary realtime chat updates; PostgreSQL notifications feed the SSE fallback. Chat files remain private in object storage.
+
+## Repository layout
+
+```text
+.
+├── .github/workflows/ci.yml       # CI checks
+├── blood_donation_backend/
+│   ├── config/                    # PostgreSQL connection and schema setup
+│   ├── routes/                    # Auth, user, chat, and admin API routes
+│   └── services/                  # Chat realtime, events, and media services
+├── website/
+│   ├── app/                       # Next.js pages and same-origin API proxy
+│   ├── lib/                       # Shared frontend API helpers
+│   └── public/                    # PWA manifest, icons, and service worker
+└── docs/images/homepage.png       # Public homepage screenshot
+```
 
 ## Run locally
 
-1. Install Node.js 20 or newer.
-2. From the repository root, install dependencies:
+Use **Node.js 24.x**. Install dependencies from the repository root:
 
-   ```text
-   npm install
-   ```
+```powershell
+npm install
+Copy-Item blood_donation_backend\.env.example blood_donation_backend\.env
+Copy-Item website\.env.example website\.env.local
+```
 
-3. Copy `blood_donation_backend/.env.example` to `blood_donation_backend/.env`. Configure `DATABASE_URL`, generate a unique `SESSION_SECRET` of at least 32 characters, set `WEB_ORIGINS=http://localhost:3001`, and set `ADMIN_EMAILS` to the administrator email addresses.
-4. Start the API in one terminal:
+Configure `blood_donation_backend/.env` with a PostgreSQL `DATABASE_URL`, a unique `SESSION_SECRET` of at least 32 characters, `WEB_ORIGINS=http://localhost:3001`, and the administrator addresses in `ADMIN_EMAILS`. Set `API_BASE_URL=http://localhost:3000` in `website/.env.local`. See [Environment variables](#environment-variables) for chat and media options.
 
-   ```text
-   npm run api
-   ```
+Start the API and website in separate terminals:
 
-   The API listens on `http://localhost:3000` and applies safe, additive database changes at startup.
+```powershell
+npm run api
+```
 
-5. Copy `website/.env.example` to `website/.env.local` and set `API_BASE_URL=http://localhost:3000`.
-6. Start the website in another terminal:
+```powershell
+npm run dev
+```
 
-   ```text
-   npm run dev
-   ```
+Open [http://localhost:3001](http://localhost:3001). The API listens on [http://localhost:3000](http://localhost:3000) and applies additive database schema changes at startup.
 
-   Open `http://localhost:3001`.
+### Local database-backed verification
 
-Run backend tests with `npm run test:api` and create a production website build with `npm run build`.
+On Windows, an isolated PostgreSQL 17 instance can be set up without administrator privileges:
 
-## Matching and privacy
+```powershell
+npm run db:local:setup
+npm run db:local:start
+npm run api:local
+```
 
-Donor matching is rules-based: blood-group compatibility, donor availability, and consented approximate location. Location coordinates are rounded before storage and are cleared when a donor pauses availability. Donors must reconfirm availability every 30 days; stale profiles are excluded from searches until reconfirmed. If a search uses a state rather than device location, results are limited to that state.
+In another terminal, run the database-backed API workflow tests:
 
-Blood requests notify recently confirmed, eligible donors in the requester's state through the in-app notification center. Requests automatically expire at their requested date and time (India time). Donors can privately express interest without sharing a contact number; requesters can review interested donors and accept or decline a response. A donor's phone is shared with the requester only after acceptance. Requesters can mark their own request fulfilled or cancelled. Users can report a request for administrator review.
+```powershell
+npm run test:api:local
+```
 
-The public home page shows aggregate counts of approved donors, fulfilled requests, and approved organizations without exposing personal information. The website includes a PWA manifest and can be installed from supported mobile browsers.
+These tests exercise donor interest and acceptance, contact privacy, stale availability, request expiry, reporting, aggregate impact, chat preferences and receipts, private groups and communities, account deletion, and chat moderation. Test accounts are cleaned up afterward. Stop the local database with `npm run db:local:stop`.
 
-## Community chat
+## Environment variables
 
-Signed-in members can join shared communities, create public communities, create member-selected private groups, or start private one-to-one conversations. An authenticated, user-wide server-sent event stream backed by PostgreSQL notifications delivers message, reaction, and receipt updates; the client reconnects to this stream instead of polling message and conversation lists. Message history loads the latest 50 messages and supports cursor-based loading of older messages. Receipts advance from sent (one grey tick), to delivered (two grey ticks), to read (two blue ticks); read is recorded in batches only for visible messages while the tab is visible, and each user can disable read receipts in chat preferences. The responsive chat includes light/dark/system appearance and per-account profile, privacy, chat, data, and notification settings. Users can export the messages currently loaded in the conversation and can delete their account after password and typed confirmation; deletion removes owned blood requests and chat data/media. The composer includes a searchable standard Unicode emoji picker and supports image, video, and voice attachments. Senders can permanently delete their messages for everyone. Members can upload private chat profile photos and share text, image, or video statuses with all signed-in members; statuses expire after 24 hours. Attachments are limited to 3 MB and private media is served through short-lived signed URLs. Members can report messages or accounts, block and unblock members, and administrators can review reports, hide messages, or suspend accounts. Search results do not expose email addresses or phone numbers. Avoid sharing contact details, addresses, or private medical information in chat.
+| Variable | Where | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | API | PostgreSQL connection string. |
+| `SESSION_SECRET` | API | Secret used to sign session cookies; use a unique value of at least 32 characters. |
+| `WEB_ORIGINS` | API | Comma-separated website origins allowed by CORS, including the exact production website origin. |
+| `ADMIN_EMAILS` | API | Comma-separated administrator email addresses. |
+| `ABLY_API_KEY` | API | Server-side Ably key for scoped chat tokens and event publishing. Never expose it in the website or commit it. |
+| `API_BASE_URL` | Website | Origin of the Express API; defaults to `http://localhost:3000` for local development. |
+| `CHAT_MEDIA_BUCKET_NAME` | API, optional | Private S3-compatible bucket for chat media. |
+| `AWS_REGION` | API, optional | Storage region; use `auto` for Cloudflare R2. |
+| `CHAT_MEDIA_S3_ENDPOINT` | API, optional | Custom S3 endpoint, such as a Cloudflare R2 endpoint. |
+| `CHAT_MEDIA_S3_FORCE_PATH_STYLE` | API, optional | Set according to the S3-compatible provider configuration. |
+| `CHAT_MEDIA_ACCESS_KEY_ID` / `CHAT_MEDIA_SECRET_ACCESS_KEY` | API, optional | Bucket-scoped credentials when the provider does not use an AWS IAM role. |
+| `MONGO_URL` | API, migration only | Only needed for the one-time legacy MongoDB-to-PostgreSQL migration. |
 
-Email, SMS, and WhatsApp delivery are not configured. There is no connected blood-bank directory or translated interface yet; these require a trusted data source and reviewed translations. Donor Mate does not determine medical eligibility or replace emergency services, hospitals, or blood banks.
+Keep the media bucket private. The API checks chat access and issues short-lived signed URLs for media. For local chat development without Ably, the SSE and polling fallbacks can be used; configure `ABLY_API_KEY` to test the primary realtime transport.
 
-## Local verification
+## Tests and CI
 
-To use an isolated PostgreSQL 17 instance without administrator privileges, run `npm run db:local:setup` once. This downloads the official EDB Windows binary archive into your user-local application data folder, initializes a loopback-only database on port 5433, and creates `blood_donation_backend/.env.pg.local` with locally generated credentials. The setup refuses to overwrite that local environment file or the existing database configuration.
+Run the API unit tests, website type-check, website unit tests, and production build with:
 
-Use `npm run db:local:start` and `npm run api:local` to start the local API, and `npm run db:local:stop` when finished. The regular `npm run api` command and `.env` remain unchanged. For the database-backed end-to-end workflow test, start PostgreSQL and run `npm run test:api:local`; it exercises donor interest, acceptance/contact privacy, stale availability, request expiry, safety reporting, aggregate impact, chat preferences and receipt privacy, private groups, public communities, account deletion, and community chat moderation, then cleans up its test accounts.
+```powershell
+npm run test:api
+npm --workspace website run lint
+npm --workspace website run test
+npm run build
+```
 
-Run the API unit tests with `npm run test:api`, type-check the website with `npm --workspace website run lint`, and create a production build with `npm run build`. Start the website locally with `npm run dev`.
+The optional Playwright browser suite is available with `npm --workspace website run test:e2e`. GitHub Actions runs the API tests, website type-check and unit tests, and production build on Node 24 for pushes and pull requests.
 
 ## Deploy on Vercel
 
-Deploy the website and API as separate Vercel projects from this repository:
+Create two Vercel projects from the same GitHub repository:
 
-- Website project root: `website/`. Set `API_BASE_URL` to the deployed API origin. The website proxies API calls so session cookies remain first-party.
-- API project root: `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS` (the exact website origin), and `ADMIN_EMAILS` in the Vercel project environment. Keep secrets server-side.
-- For private chat images, videos, voice notes, profile photos, and status media, Cloudflare R2 is supported using a separate private bucket, `AWS_REGION=auto`, `CHAT_MEDIA_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com`, and bucket-scoped R2 credentials stored as Vercel secrets (`CHAT_MEDIA_ACCESS_KEY_ID` and `CHAT_MEDIA_SECRET_ACCESS_KEY`). Keep public access disabled. AWS S3 and other S3-compatible providers are also supported through the same API.
+1. **Website:** Set the project root to `website/`. Configure `API_BASE_URL` with the deployed API origin.
+2. **API:** Set the project root to `blood_donation_backend/`. Configure `DATABASE_URL`, `SESSION_SECRET`, `WEB_ORIGINS`, `ADMIN_EMAILS`, and `ABLY_API_KEY` in the project’s environment settings. Add the optional private-media storage variables if chat attachments are enabled.
 
-The API health check is `/api/health`. Chat supports account-saved accessible color themes, JPEG/PNG/WebP images (resized and converted to WebP), MP4/WebM video, browser-recorded voice notes, 24-hour statuses, profile photos, message deletion, and read receipts. Attachments are limited to 3 MB; voice recording stops at 60 seconds. Media access is checked against chat membership and served through short-lived signed URLs. After deployment, verify account registration, sign-in, donor availability confirmation, request creation and expiry, donor responses and acceptance, report moderation, chat conversations and live updates, private media access, and CORS using the website origin. Configure the website and API deployments together when adding database schema changes; the API applies additive migrations on startup.
+Use Node.js 24.x for both projects. Set `WEB_ORIGINS` to the exact production website origin, and keep secrets only in the API project’s environment. Cloudflare R2 is supported with `AWS_REGION=auto`, an R2 `CHAT_MEDIA_S3_ENDPOINT`, and bucket-scoped credentials; AWS S3 and other S3-compatible providers are also supported.
+
+The API health endpoint is `/api/health`. After deployment, verify the website and API together, including sign-in, donor availability, request creation and responses, chat realtime status, private media access, and CORS. Deploy the API when changing backend code or database schema; deploy the website for frontend changes.
+
+## Privacy and limitations
+
+Location is shared only with donor consent, rounded before storage, and cleared when a donor pauses availability. Donors must reconfirm availability every 30 days; stale profiles are excluded from searches. Search results do not expose email addresses or phone numbers. Avoid sharing addresses or private medical information in chat.
+
+Donor Mate does not determine medical eligibility or replace a hospital, blood bank, or emergency service. Email, SMS, and WhatsApp delivery are not configured. There is no connected blood-bank directory or translated interface yet; these require a trusted data source and reviewed translations. For emergencies, contact local emergency services or a hospital.
