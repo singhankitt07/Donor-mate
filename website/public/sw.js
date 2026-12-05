@@ -1,4 +1,4 @@
-const STATIC_CACHE = "donor-mate-static-v1";
+const STATIC_CACHE = "donor-mate-static-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -31,15 +31,16 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname.startsWith("/api/")) return;
 
   event.respondWith(
-    caches.match(request).then((cached) =>
-      cached ||
-      fetch(request).then((response) => {
+    fetch(request)
+      .then((response) => {
         if (response.ok && response.type === "basic") {
           const copy = response.clone();
           void caches.open(STATIC_CACHE).then((cache) => cache.put(request, copy));
         }
         return response;
-      }),
-    ),
+      })
+      .catch(async () =>
+        (await caches.match(request, { cacheName: STATIC_CACHE })) ?? Response.error(),
+      ),
   );
 });
