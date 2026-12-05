@@ -17,6 +17,7 @@ import {
 } from "../controllers/homeContrller.js";
 import { requireAuth } from "../middleware/authenticate.js";
 import { uploadFile } from "../utils/s3Client.util.js";
+import { writeLimiter } from "../middleware/rateLimit.js";
 
 const router = express.Router();
 
@@ -28,15 +29,16 @@ router.post(
 );
 router.post("/default-donors", getDonors);
 router.get("/impact", getImpactStats);
-router.post("/blood-requests", requireAuth, createBloodRequest);
+router.post("/blood-requests", requireAuth, writeLimiter, createBloodRequest);
 router.get("/blood-requests", requireAuth, getMyRequests);
 router.get("/blood-requests/responses", requireAuth, getMyRequestResponses);
-router.patch("/blood-requests/:requestId/status", requireAuth, updateMyBloodRequestStatus);
-router.post("/blood-requests/:requestId/report", requireAuth, reportBloodRequest);
-router.post("/blood-requests/:requestId/responses", requireAuth, respondToBloodRequest);
+router.patch("/blood-requests/:requestId/status", requireAuth, writeLimiter, updateMyBloodRequestStatus);
+router.post("/blood-requests/:requestId/report", requireAuth, writeLimiter, reportBloodRequest);
+router.post("/blood-requests/:requestId/responses", requireAuth, writeLimiter, respondToBloodRequest);
 router.patch(
   "/blood-requests/:requestId/responses/:responseId",
   requireAuth,
+  writeLimiter,
   updateBloodRequestResponse,
 );
 router.get("/matching-requests", requireAuth, getMatchingRequests);

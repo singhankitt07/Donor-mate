@@ -5,6 +5,7 @@ import {
   compatibleRecipientGroups,
 } from "../utils/bloodCompatibility.js";
 import { isIndianPostalCode, isIndianRegion } from "../utils/india.js";
+import { writeAuditEvent } from "../utils/audit.js";
 const isIndianCoordinate = (lat, lng) =>
   Number.isFinite(lat) &&
   Number.isFinite(lng) &&
@@ -39,7 +40,7 @@ const expireOpenRequests = async (pool) => {
 };
 
 export const getDonors = async (req, res) => {
-  const { bloodGroup, state, lat, lng, distance = 50 } = req.body ?? {};
+  const { bloodGroup, state, city, postalCode, lat, lng, distance = 50 } = req.body ?? {};
   const compatibleGroups = compatibleDonorGroups(bloodGroup);
   if (!compatibleGroups.length) {
     return res.status(400).json({ message: "Choose a valid blood group." });
@@ -58,6 +59,9 @@ export const getDonors = async (req, res) => {
   if (!isIndianRegion(state)) {
     return res.status(400).json({ message: "Choose a valid Indian state or union territory." });
   }
+  if (postalCode !== undefined && postalCode !== null && postalCode !== "" && !isIndianPostalCode(postalCode)) {
+    return res.status(400).json({ message: "Choose a valid six-digit Indian PIN code." });
+  }
 
   const maxDistance = Number(distance);
   if (!Number.isFinite(maxDistance) || maxDistance < 1 || maxDistance > 200) {
@@ -67,7 +71,7 @@ export const getDonors = async (req, res) => {
   try {
     const { rows } = await getPool().query(
       `WITH candidates AS (
-         SELECT name, blood_group, city, state,
+         SELECT name, blood_group, city, state, postal_code,
            CASE WHEN latitude ~ '^-?[0-9]+([.][0-9]+)?$'
              THEN latitude::double precision END AS donor_lat,
            CASE WHEN longitude ~ '^-?[0-9]+([.][0-9]+)?$'
@@ -80,7 +84,7 @@ export const getDonors = async (req, res) => {
            AND availability_confirmed_at >= NOW() - INTERVAL '30 days'
            AND blood_group = ANY($3::text[])
        ), ranked AS (
-         SELECT name, blood_group, city, state,
+         SELECT name, blood_group, city, state, postal_code,
            CASE WHEN $1::double precision IS NULL THEN NULL
              ELSE 6371 * 2 * ASIN(LEAST(1, SQRT(
                POWER(SIN(RADIANS(donor_lat - $1::double precision) / 2), 2) +
@@ -94,6 +98,8 @@ export const getDonors = async (req, res) => {
        FROM ranked
        WHERE ($1::double precision IS NULL AND LOWER(state) = LOWER($4))
           OR ($1::double precision IS NOT NULL AND distance_km <= $5)
+         AND ($6::text IS NULL OR LOWER(city) = LOWER($6))
+         AND ($7::text IS NULL OR postal_code = $7)
        ORDER BY distance_km ASC NULLS LAST, blood_group, name
        LIMIT 30`,
       [
@@ -102,6 +108,8 @@ export const getDonors = async (req, res) => {
         compatibleGroups,
         state?.trim() ?? null,
         maxDistance,
+        typeof city === "string" && city.trim() ? city.trim() : null,
+        isIndianPostalCode(postalCode) ? String(postalCode) : null,
       ],
     );
     const donors = rows.map((row) => ({
@@ -219,8 +227,25 @@ export const createBloodRequest = async (req, res) => {
     if (req.user.status !== "active") {
       return res.status(403).json({ message: "This account must be approved before creating blood requests." });
     }
+    const pool = getPool();
+    const { rows: duplicateRows } = await pool.query(
+      `SELECT id FROM blood_requests
+       WHERE requested_by = $1
+         AND blood_group = $2
+         AND LOWER(state) = LOWER($3)
+         AND status = 'open'
+         AND expires_at > NOW()
+         AND created_at >= NOW() - INTERVAL '2 hours'
+       LIMIT 1`,
+      [req.user.id, bloodGroup, state.trim()],
+    );
+    if (duplicateRows[0]) {
+      return res.status(409).json({
+        message: "A similar open blood request was created recently. Update or close that request before creating another.",
+      });
+    }
     const compatibleDonors = compatibleDonorGroups(bloodGroup);
-    const { rows } = await getPool().query(
+    const { rows } = await pool.query(
       `WITH new_request AS (
          INSERT INTO blood_requests (
            patient_name, phone, unit, date, time, blood_group, location,
@@ -266,6 +291,23 @@ export const createBloodRequest = async (req, res) => {
       return res.status(400).json({ message: "Choose a request date and time in the future (India time)." });
     }
     const notifiedCount = Number(rows[0].notified_count);
+    try {
+      await writeAuditEvent({
+        actorId: req.user.id,
+        action: "blood_request.created",
+        entityType: "blood_request",
+        entityId: rows[0].id,
+        details: {
+          bloodGroup,
+          state: state.trim(),
+          unitCount,
+          notifiedCount,
+          contactShared: true,
+        },
+      });
+    } catch (auditError) {
+      console.error("Blood request audit event failed:", auditError.message);
+    }
     return res.status(201).json({
       message:
         notifiedCount > 0

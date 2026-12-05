@@ -12,15 +12,16 @@ import {
   requireAllowedOrigin,
   requireAuth,
 } from "../middleware/authenticate.js";
+import { authenticationLimiter, writeLimiter } from "../middleware/rateLimit.js";
 
 const router = express.Router();
 
-router.post("/signup", requireAllowedOrigin, signup);
-router.post("/login", requireAllowedOrigin, login);
-router.post("/logout", requireAuth, logout);
+router.post("/signup", requireAllowedOrigin, authenticationLimiter, signup);
+router.post("/login", requireAllowedOrigin, authenticationLimiter, login);
+router.post("/logout", requireAuth, writeLimiter, logout);
 router.get("/me", requireAuth, getCurrentUser);
-router.patch("/me/profile", requireAuth, updateProfile);
-router.delete("/me", requireAuth, deleteAccount);
+router.patch("/me/profile", requireAuth, writeLimiter, updateProfile);
+router.delete("/me", requireAuth, writeLimiter, deleteAccount);
 router.get("/getuser/:userId", requireAuth, getUserById);
 
 export default router;

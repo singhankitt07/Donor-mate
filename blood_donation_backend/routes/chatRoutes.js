@@ -37,6 +37,7 @@ import {
   parseChatProfilePhoto,
   parseChatStatusMedia,
 } from "../services/chatMedia.js";
+import { writeLimiter } from "../middleware/rateLimit.js";
 
 const router = express.Router();
 
@@ -48,25 +49,26 @@ router.get("/preferences", getChatPreferences);
 router.patch("/preferences", updateChatPreferences);
 router.get("/profile", getChatProfile);
 router.get("/storage", getChatStorageUsage);
-router.post("/profile/avatar", parseChatProfilePhoto, updateChatProfileAvatar);
+router.post("/profile/avatar", writeLimiter, parseChatProfilePhoto, updateChatProfileAvatar);
 router.get("/users/:userId/avatar", getChatProfileAvatar);
 router.get("/statuses", listChatStatuses);
-router.post("/statuses", parseChatStatusMedia, createChatStatus);
+router.post("/statuses", writeLimiter, parseChatStatusMedia, createChatStatus);
 router.get("/statuses/:statusId/media", getChatStatusMedia);
 router.delete("/statuses/:statusId", deleteChatStatus);
 router.post("/presence", updateChatPresence);
 router.get("/users", searchChatUsers);
-router.post("/users/:userId/report", reportChatUser);
+router.post("/users/:userId/report", writeLimiter, reportChatUser);
 router.get("/blocks", listBlockedChatUsers);
-router.post("/blocks", blockChatUser);
+router.post("/blocks", writeLimiter, blockChatUser);
 router.delete("/blocks/:userId", unblockChatUser);
 router.get("/conversations", listChatConversations);
-router.post("/conversations", createDirectConversation);
-router.post("/groups", createChatGroup);
-router.post("/communities", createChatCommunity);
+router.post("/conversations", writeLimiter, createDirectConversation);
+router.post("/groups", writeLimiter, createChatGroup);
+router.post("/communities", writeLimiter, createChatCommunity);
 router.get("/conversations/:conversationId/messages", getChatMessages);
 router.post(
   "/conversations/:conversationId/messages",
+  writeLimiter,
   parseChatAttachment,
   sendChatMessage,
 );

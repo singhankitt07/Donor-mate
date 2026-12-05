@@ -14,6 +14,13 @@ import {
   User,
 } from "@/lib/api";
 
+const requestStatusLabels: Record<string, string> = {
+  open: "Open — seeking donors",
+  fulfilled: "Fulfilled",
+  cancelled: "Cancelled",
+  expired: "Expired",
+};
+
 export default function DashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
@@ -354,7 +361,7 @@ export default function DashboardPage() {
                       {request.location} · {request.date} at {request.time}
                     </span>
                     <div className="admin-actions">
-                      <span className="status-pill">{request.status}</span>
+                      <span className="status-pill">{requestStatusLabels[request.status] ?? request.status}</span>
                       {request.status === "open" && (
                         <>
                           <button

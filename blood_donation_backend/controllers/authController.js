@@ -37,6 +37,8 @@ const toUser = (row) => ({
   state: row.state,
   postalCode: row.postal_code,
   country: row.country,
+  eligibilityConfirmedAt: row.eligibility_confirmed_at,
+  lastDonationAt: row.last_donation_at,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -61,6 +63,8 @@ export const signup = async (req, res) => {
     latitude,
     longitude,
     locationShared = false,
+    eligibilityConfirmed = false,
+    lastDonationDate,
     userType,
   } = req.body ?? {};
   const normalizedEmail =
@@ -86,6 +90,7 @@ export const signup = async (req, res) => {
     country !== "India" ||
     termsCondations !== true ||
     (userType === "Donor" && !BLOOD_GROUPS.includes(bloodGroup)) ||
+    (userType === "Donor" && eligibilityConfirmed !== true) ||
     (normalizedPhone !== null &&
       !/^(?:\+91)?[6-9]\d{9}$/.test(normalizedPhone)) ||
     (shareLocation &&
@@ -106,8 +111,8 @@ export const signup = async (req, res) => {
         name, email, age, blood_group, gender, phone, password,
         terms_condations, profile_picture, medical_report, city, address,
         state, postal_code, country, latitude, longitude, location_shared,
-        available, status, user_type
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, false, $19, $20)
+        available, status, user_type, eligibility_confirmed_at, last_donation_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, false, $19, $20, $21, $22)
       RETURNING *`,
       [
         name.trim(),
@@ -135,6 +140,10 @@ export const signup = async (req, res) => {
           ? "pending"
           : "active",
         userType,
+        userType === "Donor" ? new Date().toISOString() : null,
+        userType === "Donor" && /^\d{4}-\d{2}-\d{2}$/.test(String(lastDonationDate ?? ""))
+          ? lastDonationDate
+          : null,
       ],
     );
 

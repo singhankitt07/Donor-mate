@@ -12,6 +12,17 @@ import {
 
 type AccountType = "Donor" | "Patient" | "Hospital" | "Organization";
 
+function indiaToday() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
 export default function RegisterPage() {
   const [accountType, setAccountType] = useState<AccountType>("Donor");
   const [shareLocation, setShareLocation] = useState(false);
@@ -66,6 +77,8 @@ export default function RegisterPage() {
           locationShared: shareLocation,
           latitude: location?.lat ?? null,
           longitude: location?.lng ?? null,
+          eligibilityConfirmed: accountType === "Donor" ? form.get("eligibility") === "on" : true,
+          lastDonationDate: accountType === "Donor" ? form.get("lastDonation") || null : null,
         }),
       });
       setSuccess(
@@ -116,12 +129,18 @@ export default function RegisterPage() {
             <input id="password" name="password" type="password" autoComplete="new-password" minLength={8} required />
           </div>
           {accountType === "Donor" && (
-            <div className="field field-full">
+            <div className="field">
               <label htmlFor="bloodGroup">Blood group</label>
               <select id="bloodGroup" name="bloodGroup" defaultValue="" required>
                 <option value="" disabled>Select blood group</option>
                 {BLOOD_GROUPS.map((group) => <option key={group}>{group}</option>)}
               </select>
+            </div>
+          )}
+          {accountType === "Donor" && (
+            <div className="field">
+              <label htmlFor="lastDonation">Last donation (optional)</label>
+              <input id="lastDonation" name="lastDonation" type="date" max={indiaToday()} />
             </div>
           )}
           <div className="field">
@@ -153,6 +172,14 @@ export default function RegisterPage() {
                   <span>I consent to share this approximate location with matching searches while I am available. I can withdraw consent later.</span>
                 </label>
               )}
+            </div>
+          )}
+          {accountType === "Donor" && (
+            <div className="field field-full">
+              <label className="check-row">
+                <input name="eligibility" type="checkbox" required />
+                <span>I acknowledge that I meet the basic local eligibility guidance and will confirm final eligibility with a healthcare professional or blood bank.</span>
+              </label>
             </div>
           )}
           <div className="field field-full">

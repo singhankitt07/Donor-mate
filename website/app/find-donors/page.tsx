@@ -15,6 +15,8 @@ export default function FindDonorsPage() {
   const [bloodGroup, setBloodGroup] = useState("A+");
   const [state, setState] = useState("");
   const [radius, setRadius] = useState("25");
+  const [city, setCity] = useState("");
+  const [postalCode, setPostalCode] = useState("");
   const [location, setLocation] = useState<{ lat: number; lng: number } | null>(null);
   const [locationMessage, setLocationMessage] = useState("");
   const [donors, setDonors] = useState<DonorMatch[] | null>(null);
@@ -48,6 +50,8 @@ export default function FindDonorsPage() {
         body: JSON.stringify({
           bloodGroup,
           state: state || null,
+          city: city.trim() || null,
+          postalCode: postalCode.trim() || null,
           lat: location?.lat,
           lng: location?.lng,
           distance: Number(radius),
@@ -92,6 +96,14 @@ export default function FindDonorsPage() {
               <option value="">Choose a state (required)</option>
               {INDIA_STATES.map((item) => <option key={item}>{item}</option>)}
             </select>
+          </div>
+          <div className="field">
+            <label htmlFor="city">City (optional)</label>
+            <input id="city" value={city} onChange={(event) => setCity(event.target.value)} maxLength={100} />
+          </div>
+          <div className="field">
+            <label htmlFor="postalCode">PIN code (optional)</label>
+            <input id="postalCode" value={postalCode} onChange={(event) => setPostalCode(event.target.value)} inputMode="numeric" pattern="[1-8][0-9]{5}" maxLength={6} />
           </div>
           <div className="field field-full">
             <button className="button button-outline" type="button" onClick={useLocation} disabled={loading}>

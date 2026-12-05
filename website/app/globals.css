@@ -13,6 +13,18 @@
 
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
+.skip-link {
+  position: fixed;
+  left: 12px;
+  top: -48px;
+  z-index: 1000;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background: #202a36;
+  color: #fff;
+  font-weight: 700;
+}
+.skip-link:focus { top: 12px; }
 body {
   margin: 0;
   background: var(--paper);

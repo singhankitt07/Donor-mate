@@ -14,6 +14,8 @@ export type User = {
   latitude: string | null;
   longitude: string | null;
   isAdmin?: boolean;
+  eligibilityConfirmedAt?: string | null;
+  lastDonationAt?: string | null;
 };
 
 export type DonorMatch = {

@@ -8,49 +8,8 @@ import {
   apiRequest,
   User,
 } from "@/lib/api";
-
-type Conversation = {
-  id: string;
-  kind: "community" | "direct" | "group";
-  name: string;
-  icon: string | null;
-  topic: string | null;
-  muted: boolean;
-  otherUserId: string | null;
-  otherHasAvatar: boolean;
-  lastMessage: string | null;
-  lastMessageAt: string | null;
-  unreadCount: number;
-};
-
-type ChatMessage = {
-  id: string;
-  body: string;
-  created_at: string;
-  sender_id: string;
-  sender_name: string;
-  reactions: MessageReaction[];
-  parent_message_id?: string | null;
-  parent_body?: string | null;
-  parent_sender_name?: string | null;
-  attachment_type?: "image" | "audio" | "video" | null;
-  attachment_mime?: string | null;
-  attachment_size?: number | null;
-  sender_has_avatar?: boolean;
-  delivery_status?: "sent" | "delivered" | "read";
-  sent_at?: string;
-  delivered_at?: string | null;
-  read_at?: string | null;
-  recipient_count?: number;
-  delivered_count?: number;
-  read_count?: number;
-  pinned?: boolean;
-  delivery?: "sending" | "failed";
-  localConversationId?: string;
-  retryBody?: string;
-  retryAttachment?: File | null;
-  retryParentMessageId?: string | null;
-};
+import type { AppearanceMode, ChatMessage, ChatTheme, Conversation, MessageReaction } from "./chat-model";
+import { formatLastSeen, formatMessageDate } from "./chat-format";
 
 type ChatStatus = {
   id: string;
@@ -62,12 +21,6 @@ type ChatStatus = {
   has_avatar: boolean;
   created_at: string;
   expires_at: string;
-};
-
-type MessageReaction = {
-  emoji: string;
-  count: number;
-  reactedByMe: boolean;
 };
 
 type ChatMember = {
@@ -89,8 +42,6 @@ type ChatPresence = {
   otherOnline: boolean;
   otherLastSeenAt: string | null;
 };
-type ChatTheme = "rose" | "ocean" | "meadow" | "lavender" | "sunset";
-type AppearanceMode = "light" | "dark" | "system";
 type ChatSettingsSection = "Account" | "Privacy" | "Chats" | "Data" | "Appearance" | "Notifications";
 type UserChatSettings = {
   about: string;
@@ -157,29 +108,6 @@ const communityAnnouncements = [
 ];
 
 const communityMentions = ["@everyone", "@moderators", "@volunteers", "@donors"];
-
-function formatLastSeen(value: string | null) {
-  if (!value) return "Last seen unavailable";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Last seen unavailable";
-  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-  const today = new Date();
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return `Last seen today at ${time}`;
-  if (date.toDateString() === yesterday.toDateString()) return `Last seen yesterday at ${time}`;
-  return `Last seen ${date.toLocaleDateString([], { day: "numeric", month: "short" })} at ${time}`;
-}
-
-function formatMessageDate(value: string) {
-  const date = new Date(value);
-  const today = new Date();
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return "Today";
-  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return date.toLocaleDateString([], { day: "numeric", month: "long", year: "numeric" });
-}
 
 function shouldAutoDownloadMedia(mode: UserChatSettings["autoDownloadMedia"]) {
   if (mode === "always") return true;

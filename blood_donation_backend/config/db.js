@@ -67,6 +67,8 @@ export const connectDB = async () => {
         ALTER TABLE users ADD COLUMN IF NOT EXISTS availability_confirmed_at TIMESTAMPTZ;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS login_count INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS eligibility_confirmed_at TIMESTAMPTZ;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS last_donation_at DATE;
         ALTER TABLE users ALTER COLUMN latitude DROP DEFAULT;
         ALTER TABLE users ALTER COLUMN longitude DROP DEFAULT;
         ALTER TABLE users ALTER COLUMN latitude DROP NOT NULL;
@@ -144,6 +146,16 @@ export const connectDB = async () => {
             CHECK (status IN ('open', 'reviewed', 'dismissed')),
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           UNIQUE (request_id, reporter_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_events (
+          id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+          actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          action TEXT NOT NULL,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT,
+          details JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
 
         CREATE TABLE IF NOT EXISTS chat_conversations (
@@ -511,6 +523,10 @@ export const connectDB = async () => {
           ON notifications (user_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS safety_reports_status_created_idx
           ON safety_reports (status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS audit_events_actor_created_idx
+          ON audit_events (actor_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS audit_events_action_created_idx
+          ON audit_events (action, created_at DESC);
       `)
       .then(() => {
         console.log("PostgreSQL schema is ready.");
